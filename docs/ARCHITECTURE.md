@@ -56,6 +56,16 @@ Responsibilities:
 
 IBApp is **not** responsible for strategy logic. It is infrastructure only.
 
+**Connection-loss recovery.** IBKR's API never reconnects on its own, so recovery replaces the
+`IBApp` rather than reviving it: `research/session.py::Session.reconnect()` tears the connection
+down and rebuilds it from scratch (fresh `IBApp`, fresh `nextValidId` handshake, fresh account
+subscription). `run_live.py::reconnect_with_backoff()` checks both the session and the orders
+connection at the top of every loop iteration, suppresses signal generation while either is down,
+and retries on `RECONNECT_BACKOFF_SECONDS`. It deliberately does not wait for a fresh account
+snapshot before resuming: a rebuilt `IBApp` has no heartbeat until real callbacks arrive, and the
+RiskGate's connection-liveness rule already rejects orders until it does. This covers a socket drop
+inside a running process; a full process restart relies on startup order reconciliation instead.
+
 ### `database/`
 
 Thin persistence functions, organized by domain (see `database/README.md` for the full module map):
@@ -77,6 +87,11 @@ Handles all market data interactions with IBKR:
 - Storing bars to the database for offline use and backtesting
 
 This module is the primary data source for strategy signal generation during live trading.
+`market_data/bar_feed.py::BarFeed` sits on top of it
+for an intraday-`bar_size` live instance: it turns repeated `get_intraday_bars` polls into a
+"each completed bar exactly once" cursor, which is what lets `run_live.py` drive an intraday
+strategy the same way as a daily one. A `"1 day"` instance is unaffected and never
+touches `BarFeed`.
 
 ### `contracts/`
 
@@ -89,16 +104,17 @@ Order construction and submission logic:
 - Building IBKR `Order` objects (market, limit, bracket, etc.)
 - Calling `ib_app.placeOrder()` with a fresh order ID from `get_next_order_id()`
 - Potentially maintaining a local order registry for tracking in-flight orders
+- `order_handler.py::cancel_order`/`cancel_due_orders`:
+  the only place that calls `app.cancelOrder()`. `cancel_due_orders` is a DB-driven scheduler —
+  checked once per live-loop iteration against `orders.cancel_at` — not an in-memory timer, so a
+  process restart re-evaluates the same deadline rather than losing it.
 
 Orders should only be submitted from this layer — strategies should never call `placeOrder` directly.
 
 Account/position subscription (`reqAccountUpdates`) lives inline in
-`research/session.py::Session._connect()` — there is no separate `positions/` package. One used to
-exist (`positions/position_handler.py`, with its own dedicated IBKR connection on
-`POSITIONS_CLIENT_ID`), but nothing besides its own manual smoke test ever used that standalone
-connection path, so it was removed in favor of the one call site in `Session`. Query helpers over
+`research/session.py::Session._connect()` — there is no separate `positions/` package. Query helpers over
 `ib_app.positions` (e.g. "are we flat?", "what is our current exposure?") are still on the
-`ROADMAP.md` backlog and would need a new home when built.
+`ROADMAP.md` backlog.
 
 ### `risk/`
 
@@ -117,13 +133,28 @@ an independent cross-check, not a re-read of the same broker data — and trips 
 switch on any divergence. Position-only for now; cash reconciliation would need a local cash
 ledger that doesn't exist yet (`ROADMAP.md`).
 
+`risk/eod_checks.py::run_eod_checks()` is a second, narrower daily audit, gated once per ET trading date by `run_live.py::trading_loop()` after
+`utils.market_calendar.eod_check_time()` for an intraday instance (both canaries today): broker-flat
+check, open-order/fill-bookkeeping/signal-link checks, and (strategy-specific) an action-count and
+bar-coverage check. Pure DB reads — `run_live.py::run_eod_invariant_checks()` is the only piece that
+talks to IBKR (resyncing open orders/executions, refetching the day's bars) before calling it. Alerts
+only (kind `eod_invariants`); never trips the kill switch itself. See `RISK.md` for the full check list.
+
 ### `strategy/`
 
 Strategy implementations. See `STRATEGY.md` for the expected interface and design constraints.
 Strategies receive market data events or bar callbacks, compute signals, and emit order requests
 to the `orders/` layer.
 
-The live system supports multiple strategy instances running concurrently against the same IBApp connection; account-level state (self.account, self.positions) is shared, and account-level risk controls operate across the aggregate (see `RISK.md`).
+Each strategy instance is its own OS process
+(`run_live.py --instance <name>`, systemd template unit `paperstreet-engine@<instance>`), with
+its own pair of IBKR client IDs (one `Session`, one orders connection — see
+`utils/connection_constants.py` and `config/strategies/<instance>.toml`). Account-level state
+(`self.account`, `self.positions`) is therefore **per-process**, not shared in memory; what *is*
+shared is the SQLite database and the persisted risk latches (`risk/latch_store.py::DbLatchStore`) — a kill-switch trip in one process is visible to every other process pointed at the
+same account. Concurrent strategies must still trade disjoint symbol universes (enforced at
+startup by `utils/engine_config.py::validate_configs`) — see `STRATEGY.md` → Multi-Strategy
+Operation.
 
 ### `backtesting/`
 
