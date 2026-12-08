@@ -22,6 +22,7 @@ from market_data.market_data_service import MarketDataService
 def _make_ib():
     """A mock IB connection that emulates a daily-bar reqHistoricalData reply."""
     ib = MagicMock()
+    ib.historical_data_error = None
     bar = {"datetime": "20100104", "open": 1.0, "high": 1.0, "low": 1.0,
            "close": 1.0, "volume": 1.0}
 

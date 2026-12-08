@@ -39,7 +39,7 @@ condition.
 | ETF intraday (1-5 min) | IBKR | ~2014 (QQQ 5-min probed to 2014-01-02) | ~12y total. Supports roughly an 8y IS / 4y OOS split. Adequate but thin. |
 | CME/CBOT/NYMEX/COMEX futures | Databento GLBX.MDP3 | 2010-06-06 hard floor | Accepted tradeoff (TSMOM Open Decision #3). No 2008 crisis datapoint. |
 | CME futures | IBKR | 2.5-8y depending on instrument | Inadequate standalone. Probe result on file. |
-| Cboe futures (VX, VXM) | **Not covered by GLBX.MDP3** | IBKR only, shallow | **Known gap.** See Tier 2. |
+| Cboe futures (VX, VXM) | Cboe CFE per-contract CSVs (free); Databento `XCBF.PITCH` | CFE: VX 2004+ (usable 2007-04+, after the multiplier change). Databento: VX 2018-11-04+, VXM 2020-08+. IBKR: shallow, live only | Not in GLBX.MDP3. Source confirmed; see Tier 2. |
 
 All inception dates and depths below are indicative. **Probe actual IBKR/Databento depth
 per instrument before locking any candidate's universe**, consistent with existing
@@ -49,7 +49,7 @@ practice.
 
 ## Tier 1 — Core admissible
 
-Deep history spanning a full IS+OOS window, high liquidity at both $50k and $5M, no known
+Deep history spanning a full IS+OOS window, high liquidity at both $100k and $5M, no known
 structural discontinuities.
 
 ### ETFs — broad equity index
@@ -104,7 +104,7 @@ were carved out of existing sectors, creating a definitional break in the sector
 
 ### Futures — equity index
 
-Full-size and micro both admissible. **Micros are the default at $50k**; full-size is the
+Full-size and micro both admissible. **Micros are the default at $100k**; full-size is the
 default at $5M.
 
 | Full | Micro | Multiplier (full / micro) | Notes |
@@ -117,7 +117,7 @@ default at $5M.
 ### Futures — rates
 
 **Size on DV01, not notional.** ZN's ~$110k notional is misleading; its DV01 of roughly
-$65/bp makes a single contract an ordinary position at $50k. Full-size is appropriate here
+$65/bp makes a single contract an ordinary position at $100k. Full-size is appropriate here
 and the micro-preference rule does not apply.
 
 | Symbol | Contract | Approx DV01 |
@@ -155,7 +155,7 @@ Step 2 completes.
 
 | Instrument(s) | Caveat |
 |---|---|
-| `VX`, `VXM` (Cboe VIX futures) | **Data-blocked.** Not in GLBX.MDP3 (CME Globex only). Requires IBKR's shallow futures history or a second Databento dataset. Structurally very attractive for a $50k account (VXM is $100 x VIX, roughly $1.5k notional) and `STRATEGY.md` already lists single-instrument vol/term-structure as an in-scope family. **Resolve the data source before framing a candidate.** |
+| `VX`, `VXM` (Cboe VIX futures) | **Not in GLBX.MDP3 (CME Globex only); source confirmed.** Research history: Cboe CFE per-contract CSVs (free; monthly VX contracts from 2004, usable from 2007-04-02 after the 2007-03-26 multiplier change). Handle at load time: zero settles in the current-format files 2013-01-02 to 2013-05-17 (use the archive files), holiday-moved expiries (use published expiries, never the rule), and VIX index rows on holidays from 2022 (align on VX trade dates). Databento `XCBF.PITCH` covers VX from 2018-11-04 and VXM from 2020-08 (coverage confirmed by metadata; not yet bought). IBKR history is shallow and live-only. VXM settles to the same index as VX but is far less liquid, so VX costs must not stand in for VXM costs. Structurally very attractive for a $100k account (VXM is $100 x VIX, roughly $1.5k notional) and `STRATEGY.md` already lists single-instrument vol/term-structure as an in-scope family. Details: `RESEARCH_WORKFLOW_vix_roll_carry.md` §2.3. |
 | CME Micro Treasury Yield (`2YY`, `5YY`, `10Y`, `30Y`) | **Not smaller versions of ZT/ZF/ZN/ZB.** Yield-settled, fixed $10/bp DV01, inverted sign convention, no cheapest-to-deliver optionality. A price-based signal ported to these is wrong in a way that will not look wrong in a backtest. Use deliberately or not at all. |
 | Micro FX (`M6E`, `M6A`, `M6B`) | Spread cost as a fraction of tick is materially worse than full-size. Acceptable for low-turnover candidates only; model costs explicitly. |
 | `XLRE`, `XLC` | Short history (2015, 2018) and carved out of pre-existing sectors, so the sector set's definition changes mid-sample. Do not use in any study spanning the carve-out date without handling the break. |
@@ -174,7 +174,7 @@ challenged with evidence rather than re-litigated from scratch.
 
 | Excluded | Reason |
 |---|---|
-| **All individual company shares** | Governing constraint. IBKR history is survivor-only; no delisting-inclusive source is funded. See `STRATEGY.md`. |
+| **All individual company shares** | Governing constraint. IBKR history is survivor-only; no delisting-inclusive source is funded. See `STRATEGY.md`. One bounded exception: `stress_residual_reversal`, under the haircut and a-priori enumeration conditions in `STRATEGY.md` -> Instrument Universe Constraint. |
 | **Any screened, ranked, or selected universe** | Reinstates survivorship bias regardless of asset class. Over a hundred US ETFs liquidate annually and IBKR serves no history for closed funds. Universes must be enumerated a priori. |
 | `VXX`, `VXZ` and other volatility ETNs | `VXX` matured 2019-01 and was reissued as a new Series B note. The ticker has continuity but the instrument does not. This is a survivorship trap wearing an ETF costume. Also carries issuer credit risk. Use VX/VXM futures instead. |
 | `XIV` | Terminated 2018-02-06. The canonical example of why backtests on inverse-vol ETPs lie. |
@@ -205,3 +205,5 @@ requires:
 | Date | Change |
 |---|---|
 | 2026-07-30 | Initial version. Drafted alongside the `STRATEGY.md` Instrument Universe Constraint. |
+| 2026-10-13 | Tier 3 single-stock exclusion gains one bounded exception (`stress_residual_reversal`). |
+| 2026-10-14 | The `stress_residual_reversal` exception is unused: that candidate was killed at in-sample. The Tier 3 single-stock exclusion otherwise stands. |

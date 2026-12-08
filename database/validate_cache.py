@@ -70,7 +70,7 @@ def validate_symbol(
     diffs = mdb.validate_bars(symbol, fresh_bars, what_to_show=what_to_show)
 
     if not diffs:
-        print(f"  CLEAN — all overlapping bars match.")
+        print("  CLEAN — all overlapping bars match.")
     else:
         dates_affected = sorted(set(d["bar_datetime"] for d in diffs))
         print(f"  DISCREPANCIES: {len(diffs)} field mismatches across {len(dates_affected)} dates")
@@ -82,7 +82,7 @@ def validate_symbol(
         mdb.upsert_bars(symbol, fresh_bars, what_to_show=what_to_show)
         post_diffs = mdb.validate_bars(symbol, fresh_bars, what_to_show=what_to_show)
         if not post_diffs:
-            print(f"  Fix verified — all bars now match.")
+            print("  Fix verified — all bars now match.")
         else:
             print(f"  WARNING: {len(post_diffs)} discrepancies remain after fix.")
 

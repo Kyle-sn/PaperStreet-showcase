@@ -1,0 +1,8 @@
+[Unit]
+Description=Nightly canary backtest-vs-live parity/oracle job
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/PaperStreet
+ExecStart=/home/ubuntu/PaperStreet/.venv/bin/python -m backtesting.parity

@@ -34,15 +34,23 @@ def _normalize_bar_datetime(value, bar_size: str) -> str:
     regardless of caller.
 
     Daily/weekly/monthly bars -> date only ("YYYY-MM-DD").
-    Intraday bars -> full ISO timestamp, preserving a timezone offset if present.
+    Intraday bars -> full ISO timestamp, preserving a timezone offset if present
+    (stored as UTC for bars fetched via formatDate=2 -- see the epoch-seconds
+    branch below -- so text ordering of
+    the stored strings matches chronological order).
     """
     if isinstance(value, str):
         s = value.strip()
         if len(s) == 8 and s.isdigit():
             # Raw IBKR daily: "YYYYMMDD"
             ts = pd.to_datetime(s, format="%Y%m%d")
+        elif bar_size not in _DAILY_BAR_SIZES and s.isdigit():
+            # IBKR formatDate=2 intraday: epoch seconds (UTC), tz-unambiguous
+            # by construction -- the intraday default.
+            ts = pd.to_datetime(int(s), unit="s", utc=True)
         elif len(s) >= 8 and s[:8].isdigit() and " " in s:
-            # Raw IBKR intraday: "YYYYMMDD HH:MM:SS [TZ]" (one or two spaces).
+            # Raw IBKR intraday (formatDate=1): "YYYYMMDD HH:MM:SS [TZ]" (one
+            # or two spaces).
             parts = s.split()
             ts = pd.to_datetime(f"{parts[0]} {parts[1]}", format="%Y%m%d %H:%M:%S")
             if len(parts) >= 3:
@@ -161,20 +169,27 @@ def get_bars(
     return df
 
 
-def get_latest_bar_date(
+def count_bars_for_date(
     symbol: str,
+    bar_size: str,
+    trading_date: str,
     sec_type: str = "STK",
-    bar_size: str = "1 day",
-) -> Optional[str]:
-    """Return ISO8601 string of the most recent stored bar, or None."""
+    what_to_show: str = "TRADES",
+) -> int:
+    """Count of cached bars for `symbol`/`bar_size` on `trading_date`
+    ('YYYY-MM-DD', matched via SQLite's date() against the intraday bar's
+    UTC-stored bar_datetime -- RTH trading hours never straddle UTC midnight,
+    so the UTC date always equals the ET trading date here). Used by the
+    EOD invariant check's processed-bar-count check.
+    """
     sql = """
-        SELECT MAX(bar_datetime)
-        FROM market_data_bars
-        WHERE symbol = ? AND sec_type = ? AND bar_size = ?
+        SELECT COUNT(*) FROM market_data_bars
+        WHERE symbol = ? AND sec_type = ? AND bar_size = ? AND what_to_show = ?
+              AND date(bar_datetime) = ?
     """
     with get_connection() as conn:
-        row = conn.execute(sql, (symbol, sec_type, bar_size)).fetchone()
-    return row[0] if row else None
+        row = conn.execute(sql, (symbol, sec_type, bar_size, what_to_show, trading_date)).fetchone()
+    return row[0]
 
 
 def delete_bars_window(

@@ -17,6 +17,12 @@ Fill assumptions (see docs/BACKTESTING.md):
     price. Limit fills pay no slippage — you get your price or better.
   - Orders are good-for-one-bar: a limit that does not cross is dropped, not
     carried forward. No partial fills, no queue position.
+
+`queue()`/`fill_pending()` hold a *list* of orders per bar, not a single slot,
+so a second `queue()` call before the next `fill_pending()` never overwrites an
+earlier same-bar order. The single-symbol engine today never actually
+queues more than one order in a bar (`on_bars` dispatch caps it), so this is a
+latent-bug fix with no behavior change yet, not a currently-observable one.
 """
 
 from __future__ import annotations
@@ -51,25 +57,29 @@ class SimBroker:
         self.commission_per_share = commission_per_share
         self.commission_min = commission_min
         self.slippage_bps = slippage_bps
-        self._pending: OrderRequest | None = None
+        self._pending: list[OrderRequest] = []
 
     # ------------------------------------------------------------------
     # next_open model
     # ------------------------------------------------------------------
 
     def queue(self, order: OrderRequest | None) -> None:
-        """Hold an order to be filled against the next bar. Overwrites any
-        unfilled prior order (good-for-one-bar)."""
-        self._pending = order
+        """Hold an order to be filled against the next bar. Appends to the
+        bar's pending list rather than overwriting it (see module docstring);
+        `None` (no signal this bar) is a no-op."""
+        if order is not None:
+            self._pending.append(order)
 
-    def fill_pending(self, bar: dict) -> Fill | None:
-        """Attempt to fill the queued order against `bar`, using its open as the
-        market reference. Clears the pending order regardless of outcome."""
-        order = self._pending
-        self._pending = None
-        if order is None:
-            return None
-        return self._simulate(order, bar, market_price=bar["open"])
+    def fill_pending(self, bar: dict) -> list[Fill]:
+        """Attempt to fill every queued order against `bar`, using its open as
+        the market reference. Clears the pending list regardless of each
+        order's outcome (good-for-one-bar) and returns only the orders that
+        actually filled, in queue order."""
+        orders, self._pending = self._pending, []
+        return [
+            fill for order in orders
+            if (fill := self._simulate(order, bar, market_price=bar["open"])) is not None
+        ]
 
     # ------------------------------------------------------------------
     # close model

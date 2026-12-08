@@ -51,7 +51,7 @@ class Portfolio:
         Every applied fill, in order.
     """
 
-    def __init__(self, starting_cash: float = 50_000.0, allow_short: bool = True):
+    def __init__(self, starting_cash: float = 100_000.0, allow_short: bool = True):
         self.starting_cash = starting_cash
         self.cash = starting_cash
         self.position = 0.0

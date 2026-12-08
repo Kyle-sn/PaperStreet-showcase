@@ -18,7 +18,7 @@
 
 vm  0644  vm/ibc/config.ini                                 /home/ubuntu/IBC/config.ini
 vm  0644  vm/systemd/gateway-ibc.service                    /etc/systemd/system/gateway-ibc.service
-vm  0644  vm/systemd/paperstreet-engine.service              /etc/systemd/system/paperstreet-engine.service
+vm  0644  vm/systemd/paperstreet-engine@.service             /etc/systemd/system/paperstreet-engine@.service
 vm  0644  vm/systemd/paperstreet-db-backup.service           /etc/systemd/system/paperstreet-db-backup.service
 vm  0644  vm/systemd/paperstreet-db-backup.timer             /etc/systemd/system/paperstreet-db-backup.timer
 vm  0644  vm/journald/paperstreet.conf                       /etc/systemd/journald.conf.d/paperstreet.conf
@@ -29,6 +29,8 @@ vm  0644  vm/systemd/paperstreet-trading-start.service         /etc/systemd/syst
 vm  0644  vm/systemd/paperstreet-trading-start.timer           /etc/systemd/system/paperstreet-trading-start.timer
 vm  0644  vm/systemd/paperstreet-trading-stop.service          /etc/systemd/system/paperstreet-trading-stop.service
 vm  0644  vm/systemd/paperstreet-trading-stop.timer            /etc/systemd/system/paperstreet-trading-stop.timer
+vm  0644  vm/systemd/paperstreet-parity.service                /etc/systemd/system/paperstreet-parity.service
+vm  0644  vm/systemd/paperstreet-parity.timer                  /etc/systemd/system/paperstreet-parity.timer
 
 pi  0644  pi/sshd/01-paperstreet-hardening.conf               /etc/ssh/sshd_config.d/01-paperstreet-hardening.conf
 pi  0644  pi/journald/paperstreet.conf                        /etc/systemd/journald.conf.d/paperstreet.conf

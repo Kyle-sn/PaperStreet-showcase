@@ -13,7 +13,7 @@ real candidate cluster touched yet — the IS/OOS one-shot (Steps 4–7) is the 
 - `basket_statarb_proposal.md` — the collaborating researcher's full production-scale proposal.
   This workflow is the **lightweight first test** of that proposal's *core* hypothesis, not an
   implementation of the full stack.
-- `MULTI_STRATEGY_REFACTOR.md` — the interface/engine groundwork that lets PaperStreet *express
+- `docs/MULTI_STRATEGY_REFACTOR.md` — the interface/engine groundwork that lets PaperStreet *express
   and validate* a basket. Stage 1 of this workflow depends on Phase 3 (N-symbol engine); Stage 0
   deliberately does not.
 - `STRATEGY.md`, `BACKTESTING.md` — the existing strategy interface, validation-gate, and
@@ -201,13 +201,13 @@ Include, and stress, **all** of:
 
 Only reachable via Stage 1 (a basket must run as a real `BasketStrategy` through PaperStreet's
 N-symbol engine and live loop first). Multi-leg submission, exposure aggregation, and the
-borrow/dividend cost model in live form are prerequisites — see `MULTI_STRATEGY_REFACTOR.md`
+borrow/dividend cost model in live form are prerequisites — see `docs/MULTI_STRATEGY_REFACTOR.md`
 Phases 2–4 and `RISK.md`.
 
 ### Step 9 — Pre-live checklist → live small
 
 Standard pre-live gate (per `RISK.md`): system-wide order-size cap, kill switch, exposure check,
-and PDT-floor headroom all in place. Multi-leg atomicity policy resolved (`MULTI_STRATEGY_REFACTOR.md`
+and PDT-floor headroom all in place. Multi-leg atomicity policy resolved (`docs/MULTI_STRATEGY_REFACTOR.md`
 Open Decision #4). Size the first live basket against the **$25k PDT floor**, not starting equity:
 a long/short basket's **gross** exposure is roughly 2× its net, so size so the worst plausible
 joint drawdown leaves equity comfortably above the floor.
@@ -410,7 +410,7 @@ Steps 4–7 (separate task).
 | `sim.py` | Per-basket daily long/short-spread state machine; fixed shares; gap-conservative next-open stop fills. **Research discovery tool, NOT the validation gate** (#8) — `backtesting/` engine is the gate at Stage 1. |
 | `data.py` | Cache-first daily `ADJUSTED_LAST` loader + one-time serialized TWS prewarm. |
 | `known_good.py` | The harness below. |
-| `tests/test_basket_statarb.py` | 14 hermetic synthetic tests: cointegration recovers a known vector, half-life recovers a known OU half-life, ADF/z-score behave on stationary vs. random walk, sim round-trips a constructed spread. |
+| `tests/archive/basket_statarb/test_basket_statarb.py` | 14 hermetic synthetic tests: cointegration recovers a known vector, half-life recovers a known OU half-life, ADF/z-score behave on stationary vs. random walk, sim round-trips a constructed spread. |
 
 Resolved-during-machinery decisions: **#6** z-score lookback — fixed 60 trading days (parameterized,
 revisit before IS eval); **#8** tooling boundary — research sim for discovery, `backtesting/` engine
@@ -477,5 +477,5 @@ detection, is the question.
 python -m research.killed.basket_statarb.data PREWARM GOOG GOOGL DUK REGN KO NVDA XOM BIIB "15 Y"
 # offline thereafter:
 python -m research.killed.basket_statarb.known_good     # side-by-side readout
-pytest tests/test_basket_statarb.py -q           # synthetic primitive tests
+pytest tests/archive/basket_statarb -q           # synthetic primitive tests
 ```

@@ -13,6 +13,7 @@ mid-frequency scale — query volume is low and the dataset fits comfortably in 
 All database access is centralized in the `database/` module:
 - `database/account.py` — account and position snapshots
 - `database/trading.py` — orders, executions, and trade groups
+- `database/risk.py` — shared, persisted risk-latch state (kill switch, daily loss limit)
 
 No other module should issue raw SQL. If new persistence is needed, add a function to the
 appropriate submodule.
@@ -32,6 +33,28 @@ made when it fires. Multi-process operation is expected (the live app, data-pull
 research sessions all open the same DB). When sustained concurrent writing becomes routine — or
 `database is locked` errors start appearing in logs — migrate to Postgres. Until then, SQLite is
 sufficient for the single-writer-at-a-time reality.
+
+**Multi-writer operation.** Two or more engine processes (one per strategy instance) write
+concurrently by design — this is the named trigger, and the decision is to stay on SQLite with
+mitigations rather than migrate:
+
+- An explicit 5s `busy_timeout` PRAGMA on every connection (`database/db.py::get_connection`) —
+  belt-and-suspenders alongside `sqlite3`'s own 5s default.
+- DB writes inside IBKR callbacks (`ib_app.py::_persist`) never drop silently on failure: a
+  failure is logged, queued, and surfaced as a consolidated Discord alert on the next live-loop
+  iteration (`run_live.py::alert_persist_failures`) — `sqlite_busy` for lock contention
+  (`database/db.py::is_lock_error`), `db_write_failed` otherwise. Order/execution write failures
+  additionally flag a resync (`run_live.py::handle_resync_flags`) so the DB self-heals via
+  `reqOpenOrders`/`reqExecutions` instead of staying wrong.
+- `initialize_db()` does not swallow migration exceptions unconditionally — only the two
+  known-benign races (fresh DB has no `orders` table yet; two processes/threads both adding the
+  same column concurrently) are tolerated; anything else propagates.
+- Short transactions and a single migration runner (`scripts/start_engines.sh` runs
+  `initialize_db()` once before either engine process starts) keep write windows small.
+
+**Concrete escalation threshold:** if `sqlite_busy` alerts fire on **2 or more distinct trading
+days** not explained by a known one-off (a backup job, a manual migration run) — start the
+Postgres migration. Until then, this SQLite hardening is considered sufficient.
 
 ---
 
@@ -140,13 +163,29 @@ callbacks arrive, or as `status='REJECTED'` from `ib_app.py::error()` if IBKR re
 submission-time validation (e.g. error 321, Read-Only API) — those never reach `orderStatus` at all.
 
 `ib_order_id` resets to 1 on every Gateway restart, so distinct orders from different sessions
-can share the same value.
-`get_order_db_id()` and `update_order_status_by_ib_id()` now check `ib_perm_id` (globally
-unique) first, falling back to `ib_order_id` only to resolve the *initial* correlation before
-a perm id is known — and even then matching the most recently created row with that id, since
-a row is always inserted immediately before `placeOrder()`, never any older row that happens
-to share it. `update_order_status_only()` (used by `openOrder()`'s startup self-heal) patches
-just `status`/`ib_perm_id` without touching fill bookkeeping fields it doesn't have data for.
+can share the same value. With several engine processes, each on its own API client connection,
+this collision is routine rather than rare: each process mints its own `ib_order_id` sequence starting from 1, so **the same `ib_order_id` can
+simultaneously belong to two different orders, one per process.** `client_id` (the placing API
+client's connection id) disambiguates them; `(client_id, ib_order_id)` — not `ib_order_id` alone
+— is the correlation key while a perm id is still unknown.
+`get_order_db_id()` and `update_order_status_by_ib_id()` check `ib_perm_id` (globally
+unique) first, falling back to `ib_order_id` scoped by a **required** `client_id` keyword only
+to resolve the *initial* correlation before a perm id is known — and even then matching the most
+recently created row with that pair, since a row is always inserted immediately before
+`placeOrder()`, never any older row that happens to share it. `client_id` is required (not
+defaulted) precisely so a forgotten call site fails loudly instead of silently doing an unscoped
+lookup that could land on another process's order. `update_order_status_only()` (used by
+`openOrder()`'s startup self-heal) patches just `status`/`ib_perm_id` without touching fill
+bookkeeping fields it doesn't have data for.
+
+`ib_app.py`'s `orderStatus`/`openOrder`/`execDetails` callbacks additionally filter on a
+**foreign-callback check** (`IBApp._is_foreign_callback`): if the callback's own reported client
+id doesn't match this connection's `self.clientId`, the write (and, for `openOrder`, the
+in-memory `open_orders` registry update) is skipped and logged at debug. This defends against
+Gateway's Master API Client ID potentially receiving callbacks for *every* connected client's
+orders once a second engine process is running (which client holds the Master Client ID is a
+GUI-only Gateway setting; see `IBKR_NOTES.md` → Client ID) — without it, the
+non-owning process could overwrite the owning process's order row.
 
 ```sql
 CREATE TABLE orders (
@@ -154,6 +193,7 @@ CREATE TABLE orders (
     ib_order_id         INTEGER,                    -- client-assigned orderId; nullable, not unique (IB assigns per-connection); resets to 1 on every Gateway restart
     ib_perm_id          INTEGER,                    -- IBKR permanent ID (set after submission) -- globally unique; the correlation key once known, see note above
     ib_parent_id        INTEGER,
+    client_id           INTEGER,                    -- API client id that placed the order; nullable; scopes ib_order_id (see note above); rows predating the column backfilled to 0
     symbol              TEXT    NOT NULL,
     sec_type            TEXT    NOT NULL DEFAULT 'STK',
     action              TEXT    NOT NULL,           -- 'BUY' or 'SELL'
@@ -173,6 +213,10 @@ CREATE TABLE orders (
     why_held            TEXT,
     strategy_name       TEXT,                       -- strategy name that originated the order
     trade_group_id      TEXT,                       -- logical trade this order belongs to (trades.trade_group_id); nullable
+    role                TEXT    NOT NULL DEFAULT 'open' CHECK(role IN ('open', 'reduce')),  -- mirrors OrderRequest.role
+    blocking            INTEGER NOT NULL DEFAULT 1,  -- mirrors OrderRequest.blocking (working-order guard)
+    cancel_at           TEXT,                        -- absolute deadline for the cancel scheduler; NULL = never
+    signal_id           INTEGER REFERENCES strategy_signals(id),  -- originating strategy_signals row; nullable, going-forward only
     created_at          TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at          TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
@@ -181,8 +225,24 @@ CREATE TABLE orders (
 `trade_group_id` groups the N order rows of one logical trade. A single-symbol round
 trip has two orders (entry + exit) sharing one id; a basket later shares one id across
 all legs. It is **nullable** and applied **going forward only** — historical orders are
-not backfilled (see `MULTI_STRATEGY_REFACTOR.md` Open Decision #1). The write path stamps
+not backfilled, since reconstructing historical groups by matching buys/sells is lossy. The
+write path stamps
 it at submission (see `trades` below).
+
+Rows that predate `role`/`blocking`/`cancel_at`/`signal_id`
+(`database/trading.py::migrate_orders_role_cancel_signal`) are backfilled `role='open'`,
+`blocking=1` — accurate, since no flatten-role or non-blocking order existed before them. `role`
+exists for the intended "kill switch still lets flatten orders through" policy; it is recorded on
+every order, but the `RiskGate`/`KillSwitchRule` bypass is **not yet wired** (see `RISK.md` →
+Known Gaps). `role` does drive the working-order guard, which never suppresses a `'reduce'`
+signal. `blocking` feeds the working-order guard
+(`database/trading.py::has_open_blocking_order`, `run_live.py::_has_working_order`): a new
+`blocking=True` signal for a symbol is suppressed while a non-terminal `blocking=True` order
+for that (symbol, strategy_name, client_id) already exists; a non-blocking order (e.g. the
+metronome's daily DAY-expiry probe) never blocks or is blocked. `cancel_at` is an
+absolute ISO deadline (resolved from `OrderRequest.cancel_after_s` at placement time, not a
+relative offset) so `orders/order_handler.py::cancel_due_orders` — checked once per live-loop
+iteration — is restart-safe.
 
 ### `executions`
 
@@ -195,6 +255,7 @@ CREATE TABLE executions (
     order_id            INTEGER REFERENCES orders(id),
     ib_exec_id          TEXT    UNIQUE,             -- IBKR execution ID
     ib_order_id         INTEGER,
+    client_id           INTEGER,                    -- API client id that owns the filled order; nullable; same scoping note as orders.client_id
     account             TEXT,
     symbol              TEXT    NOT NULL,
     sec_type            TEXT    NOT NULL DEFAULT 'STK',
@@ -209,9 +270,19 @@ CREATE TABLE executions (
     liquidation         INTEGER NOT NULL DEFAULT 0,
     exchange            TEXT,
     executed_at         TEXT    NOT NULL,
+    note                TEXT,                         -- set only on a synthetic, non-fill row; NULL for every real fill
     created_at          TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 ```
+
+`note` (`database/trading.py::migrate_executions_note`) is going-forward only, with no backfill:
+nothing before it needs labeling. Its one use is the synthetic `+999` BOT row (`executed_at`
+2026-09-23T20:39Z) for IBKR's pre-existing 999-share QQQ paper demo-seed position, which had no
+`orders` rows. That position was liquidated through the API; because
+`get_recorded_net_position()` sums all-time executions with no baseline, the synthetic row keeps
+recorded position equal to the broker's — `order_id=NULL` (no real order backs it) and
+`ib_exec_id='manual-adj-qqq-999'` are the other two tells that distinguish it from a real fill in an
+audit; `note` is the human-readable one.
 
 ### `trades`
 
@@ -250,7 +321,7 @@ shares (BOT positive, SLD negative) and transitions `open → closed` when they 
 A partial exit leaves a non-zero net and keeps the trade `open`.
 
 `partial` and `broken` are reserved for future multi-leg atomicity handling (a basket entry
-with a rejected leg — `MULTI_STRATEGY_REFACTOR.md` Open Decision #4); nothing emits them yet.
+with a rejected leg; the policy is undecided, see `ROADMAP.md` Backlog); nothing emits them yet.
 
 ### `market_data_bars`
 
@@ -305,22 +376,82 @@ All incoming `bar_datetime` values are normalized to canonical ISO 8601 at write
 ### `strategy_signals`
 
 Every signal a strategy emits, including no-ops (`action IS NULL`). Linked to the resulting
-order (if any) via `order_id` once that order is placed.
+order (if any) via `order_id` once that order is placed. Written by `run_live.py::process_bar`:
+one row per emitted `OrderRequest`, or one no-op row per processed
+bar when the strategy emits nothing, so the table is a complete per-bar record rather than
+just a log of trades.
 
 ```sql
 CREATE TABLE strategy_signals (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    strategy_name TEXT NOT NULL,
-    symbol        TEXT NOT NULL,
-    action        TEXT,                        -- 'BUY', 'SELL', or NULL for a no-op
-    quantity      INTEGER,
-    bar_datetime  TEXT,
-    bar_close     REAL,
-    executed      INTEGER NOT NULL DEFAULT 0,
-    order_id      INTEGER REFERENCES orders(id),
-    signal_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy_name     TEXT NOT NULL,
+    symbol            TEXT NOT NULL,
+    action            TEXT,                        -- 'BUY', 'SELL', or NULL for a no-op
+    quantity          INTEGER,
+    bar_datetime      TEXT,                         -- the bar's start (matches market_data_bars.bar_datetime)
+    bar_close         REAL,
+    executed          INTEGER NOT NULL DEFAULT 0,
+    order_id          INTEGER REFERENCES orders(id),
+    instance          TEXT,                         -- StrategyConfig.instance
+    client_id         INTEGER,                      -- orders-connection client id that would place this signal's order
+    bar_end           TEXT,                         -- bar start + bar_size (BarFeed's cursor unit); NULL for daily-bar instances
+    decision_state    TEXT,                         -- JSON from BaseStrategy.decision_state() as of this bar
+    suppressed_reason TEXT,                         -- set when a signal was produced but not submitted; NULL = no signal or a submitted one
+    signal_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 ```
+
+`instance`/`client_id`/`bar_end`/`decision_state`/`suppressed_reason`
+(`database/trading.py::migrate_strategy_signals_ledger_columns`) are going-forward only, with no
+backfill. `decision_state` is this table's parity-job comparison surface — the live side's indicator snapshot to diff against a
+backtest replay of the same bars. `suppressed_reason` is set by
+`run_live.py::execute_trade`/`mark_signal_suppressed` for a signal that was produced but never
+reached IBKR: `"blocking_order_open"` (the working-order guard), `"risk_gate_rejected"`,
+or `"order_db_save_failed"`.
+
+### `risk_latches` / `risk_latch_events`
+
+Shared, persisted state for the sticky pre-trade risk rules (`risk/rules.py::KillSwitchRule`,
+`DailyLossLimitRule`), so a trip survives a
+process restart and is visible across every engine process sharing an account (two engine
+processes writing concurrently is the SQLite migration-trigger condition documented above).
+`risk_latches` holds current state, keyed by `(name, account, trading_date)`; `risk_latch_events`
+is an append-only audit trail of every trip/reset, independent of whatever the current-state row
+says now.
+
+```sql
+CREATE TABLE risk_latches (
+    name         TEXT NOT NULL,
+    account      TEXT NOT NULL DEFAULT '',
+    trading_date TEXT NOT NULL DEFAULT '',   -- '' for non-date-scoped latches (kill switch)
+    tripped      INTEGER NOT NULL DEFAULT 0,
+    reason       TEXT,
+    actor        TEXT,
+    updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (name, account, trading_date)
+);
+
+CREATE TABLE risk_latch_events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL,
+    account      TEXT NOT NULL DEFAULT '',
+    trading_date TEXT NOT NULL DEFAULT '',
+    event        TEXT NOT NULL,              -- 'trip' or 'reset'
+    reason       TEXT,
+    actor        TEXT NOT NULL DEFAULT 'system',
+    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+```
+
+The kill switch is scoped to `(name='kill_switch', account, trading_date='')` — never
+date-scoped, so it stays tripped indefinitely until a manual reset. The daily loss limit is
+scoped to `(name='daily_loss_limit', account, trading_date=<current ET date>)` — a new ET
+trading date is simply a different, unwritten key, which is how the latch auto-expires with no
+explicit expiry code (see `risk/latch_store.py::current_trading_date`, a calendar-only ET-date
+computation, not `utils/market_calendar.py`'s exchange-holiday-aware calendar).
+
+Both tables are new (not an `ALTER TABLE` on an existing table), so `initialize_db()` picks them
+up via `schema.sql`'s `CREATE TABLE IF NOT EXISTS` with no migration function needed.
 
 ---
 
@@ -332,9 +463,11 @@ Currently stored as a plain dict in `self.historical_data`. The shape is:
 
 ```python
 {
-    "datetime":  str,    # IBKR date string — format varies by bar size
-                         # e.g. "20240115 09:30:00 US/Eastern" for intraday
-                         #      "20240115" for daily
+    "datetime":  str,    # IBKR date string — format varies by bar size and formatDate
+                         # e.g. "1705318200" (epoch seconds) for intraday
+                         #      "20240115 09:30:00 US/Eastern" for intraday under the
+                         #        legacy formatDate=1 path (still supported for reads)
+                         #      "20240115" for daily (always formatDate=1)
     "open":      float,
     "high":      float,
     "low":       float,
@@ -346,7 +479,17 @@ Currently stored as a plain dict in `self.historical_data`. The shape is:
 ```
 
 When consuming bar data for strategy work, convert `datetime` to a proper `datetime` object.
-Be mindful of timezone — IBKR returns intraday times in the exchange timezone unless overridden.
+`market_data/ibkr_client.py` requests intraday bars with `formatDate=2` (epoch seconds), so stored
+timestamps are timezone-unambiguous regardless of Gateway version, unlike `formatDate=1`'s
+label-dependent string. `DEFAULT_INTRADAY_TZ` is only a fallback for a label-less `formatDate=1`
+intraday string, which the current Gateway does not send. Daily bars are unaffected (`formatDate=1`,
+`"YYYYMMDD"`, no time component to disambiguate).
+
+A completed **intraday** bar also has an implicit *end* time (`start + bar_size`), which is
+the unit `market_data/bar_feed.py::BarFeed` tracks its cursor in and what
+`strategy_signals.bar_end` records — distinct from `bar_datetime`/the dict's `"datetime"` key,
+which is always the bar's *start*. See `STRATEGY.md` → State and Warm-Up for how a strategy
+consumes this via the live loop.
 
 ### Contract (IBKR)
 
@@ -387,11 +530,12 @@ Order construction should live in `orders/` only.
 
 - All monetary values are stored as `REAL` (float) in USD unless otherwise noted.
 - `bar_datetime` in `market_data_bars` is always stored as a canonical **ISO 8601** string —
-  date-only (`"YYYY-MM-DD"`) for daily/weekly/monthly bars, full ISO for intraday.
-  `database/market_data.py::_normalize_bar_datetime` coerces every write (raw IBKR
-  `"YYYYMMDD"` / `"YYYYMMDD  HH:MM:SS"` or already-ISO) into this form so the UNIQUE key
-  dedups correctly. `migrate_bar_datetimes()` (run by `initialize_db`) rewrites any legacy
-  non-ISO rows and drops the duplicates they created.
+  date-only (`"YYYY-MM-DD"`) for daily/weekly/monthly bars, full ISO (UTC-offset, e.g.
+  `"2026-09-29T09:30:00+00:00"`) for intraday. `database/market_data.py::_normalize_bar_datetime`
+  coerces every write (raw IBKR `"YYYYMMDD"` / `"YYYYMMDD  HH:MM:SS"[ TZ]` / a bare epoch-seconds
+  digit string from `formatDate=2` / already-ISO) into this form so the UNIQUE key
+  dedups correctly regardless of which `formatDate` fetched the row. `migrate_bar_datetimes()`
+  (run by `initialize_db`) rewrites any legacy non-ISO rows and drops the duplicates they created.
 - `executed_at` in `executions` uses the timestamp string from IBKR's `Execution.time` field,
   which is in the format `"YYYYMMDD  HH:MM:SS"` (note double space). Parse before storing if
   you want proper DATETIME indexing.
@@ -446,6 +590,74 @@ Databento pulls persisted as raw .dbn.zst (immutable source-of-truth, re-derivab
 without re-billing) → parsed via the official client (.to_df(), correct fixed-point
 price + ns-timestamp handling) → SQLite market_data cache (research layer). CSV/JSON
 only as derived artifacts, never the primary store.
+
+## Treasury Auction and ZN Raw Stores (research layer)
+
+Both are git-ignored and written by `research/killed/treasury_auction_cycle/`.
+
+- `data/raw/treasury/`: Treasury Fiscal Data `auctions_query` JSON for Notes and Bonds
+  (`auctions_pull.py pull`), sha256 in `MANIFEST.json`. `auctions_pull.load()` returns one row
+  per auction with `announce_date`, `offering_amt`, and a `cluster` (`mid` for 3/10/30-year,
+  `end` for 2/5/7-year; the 20-year is `other`). `term` is the auction's own tenor
+  (`nominal_tenor`: remaining maturity rounded to the nearest standard tenor), not
+  `original_security_term`, which is the tenor the reopened security was first issued at.
+  Dropped at load: offerings under $1B (test auctions), TIPS (`inflation_index_security`) and
+  2-year FRNs (`floating_rate`), all of which share the Note/Bond types. `pit_check.anchors()`
+  groups auctions into clusters by contiguity (gap over 4 calendar days starts a new one).
+- `data/raw/databento/zn/`: GLBX.MDP3 `ZN.FUT` `ohlcv-1d`, `statistics` and `definition`
+  as `.dbn.zst`, one file per year for the last two (`databento_pull.py`), sha256 in
+  `MANIFEST.json`, verified by `zn_check.py`. Load rules: the daily bars are UTC days, not CME
+  trade dates, so price series come from settlements (`stat_type` 3, keyed by `ts_ref`);
+  the parent query also returns user-defined spreads, filter to `^ZN[HMUZ]\d$`; a contract is
+  `(raw_symbol, expiration)` because one-digit years repeat each decade; definitions hold
+  one-day-apart expiry revisions; some settle records are `0.0` placeholders.
+
+- `data/raw/fomc/`, `data/raw/macro/`: Fed FOMC pages as fetched, and FRED release dates for CPI
+  (10) and Employment Situation (50), loaded by `research/killed/treasury_auction_cycle/macro_calendar.py`
+  (`load_fomc`, `headline`). FRED lists non-headline revision events under the same releases;
+  `headline` keeps the real print. Unscheduled FOMC events are flagged and are not point-in-time.
+
+## Cboe Raw Store (research layer)
+
+Under `data/raw/cboe/` (git-ignored), written by `research/killed/vix_roll_carry/cboe_pull.py pull`,
+which never re-downloads or overwrites a file already on disk:
+
+- `vx_archive/CFE_<month code><yy>_VX.csv`: monthly VX contracts expiring 2004-05 to 2013-06.
+- `vx_current/VX_<expiry>.csv`: monthly VX contracts expiring 2013-01 onward, named by
+  `vx_product_list.json` (the one file refreshed on each pull). Weeklies are not stored.
+- `indices/VIX_History_<pull date>.csv`: the VIX index history, one snapshot per pull day.
+- `MANIFEST.json`: sha256 and size per file; a pull aborts if a stored contract file changed.
+
+Known defects, handled at load time rather than edited in the raw files: the current-format
+files have zero settles for every contract from 2013-01-02 to 2013-05-17 (the archive has them;
+the archive takes precedence on overlap). Archive prices before 2007-03-26 are on the old ×10
+scale. See `research/killed/research_notes/RESEARCH_WORKFLOW_vix_roll_carry.md` §2.3.
+
+## Equity Caches (research layer)
+
+Under `data/cached_equity_data/` (git-ignored, reconstructible, copied between machines by hand;
+there is no code in this repo that downloads them):
+
+- `daily_closes/`: Databento EQUS.SUMMARY ohlcv-1d reduced to `bars.parquet`
+  (`symbol, date, close_adj, close_split, raw_close, dollar_volume`; close-only),
+  `definitions.parquet` (`symbol, first_date, last_date`) and `manifest.json`. 2024-07-01 to
+  2026-07-24, ~15.9k symbols **including delisted and renamed ones**. Days with no trade are
+  stored as all-zero rows (`dollar_volume` 0) and must be masked, not read as prices.
+  `close_split` is split-adjusted (comparable to IBKR `TRADES`); `close_adj` is also
+  dividend-adjusted (comparable to `ADJUSTED_LAST`).
+- `corp_actions/`: per-ticker `<SYM>.splits.parquet` and `<SYM>.dividends.parquet` with
+  `historical_adjustment_factor`, plus `manifest.json`.
+
+- `ibkr_daily/` (written by `research/killed/stress_residual_reversal/ibkr_daily_pull.py`):
+  `candidates.csv` (cache symbols ranked by peak 252-day median dollar volume), `types.csv`
+  (IBKR `stockType`, `conId`, per symbol, scanned in rank order until 1,000 COMMON), and
+  `bars/<SYM>.parquet` (longest-available `TRADES` daily bars with raw IBKR volume; an empty file
+  marks a name IBKR did not serve; it is written only after a later fetch succeeds, since a
+  timeout and a rejected request look identical, and 3 consecutive misses abort the pull
+  unmarked as an assumed outage). `universe_eligible.parquet` / `universe_diag.csv` are the
+  month-start membership table and per-rule survivor counts from `universe_build.py`.
+
+Only two years deep, so these supplement IBKR daily history rather than replace it.
 
 ## Futures Research Database
 

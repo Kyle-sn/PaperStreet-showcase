@@ -9,8 +9,8 @@ off OHLCV bars. The ERCOT market maker is the first member.
 It is kept separate (rather than forced into on_bars) because the input and the
 output differ fundamentally: it consumes settlement *estimates* and returns
 *quote* dicts, not OHLCV bars and OrderRequests. Sharing one interface would
-contort both. The two families are generalized to multi-symbol together (see
-docs/MULTI_STRATEGY_REFACTOR.md → Decision 4) so the system never carries one
+contort both. The two families are generalized to multi-symbol together so
+the system never carries one
 generalized and one un-generalized interface.
 """
 
@@ -55,8 +55,7 @@ class BaseQuotingStrategy(SymbolsMixin, ABC):
 
         The return is a per-symbol *mapping* (not a list) because a quote dict
         carries no symbol of its own — keying it externally by symbol mirrors the
-        `estimates` input and leaves the documented quote-dict shape untouched
-        (docs/MULTI_STRATEGY_REFACTOR.md → Open Decision #2, resolved).
+        `estimates` input and leaves the documented quote-dict shape untouched.
 
         Parameters
         ----------

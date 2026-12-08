@@ -10,7 +10,7 @@ Covers, for each registered strategy:
 - suppresses signals during warm-up
 - once warmed up, returns None or a valid OrderRequest tagged with symbol/name
 
-Plus the multi-symbol generalization (docs/MULTI_STRATEGY_REFACTOR.md → Phase 1):
+Plus the multi-symbol generalization:
 - on_bars dispatches a single-symbol strategy's on_bar and wraps the result
 - a multi-symbol stub receives a multi-key bars dict and emits per-symbol orders
 - self.symbol stays a single-symbol convenience and the symbols=/symbol= factory
@@ -49,14 +49,14 @@ def test_on_bar_accepts_position(name):
 
 @pytest.mark.parametrize("name", ALL_STRATEGIES)
 def test_warmup_returns_none(name):
-    strategy = build_strategy(name, symbol="SPY")
+    strategy = build_strategy(name, symbols=["SPY"])
     # A single bar must never be enough to fire a signal.
     assert strategy.on_bar(_bar(100.0), position=0.0) is None
 
 
 @pytest.mark.parametrize("name", ALL_STRATEGIES)
 def test_signals_are_valid_order_requests(name):
-    strategy = build_strategy(name, symbol="SPY")
+    strategy = build_strategy(name, symbols=["SPY"])
     # Feed a noisy ramp so warm-up completes and signals are produced.
     prices = [100, 101, 99, 103, 97, 105, 95, 110, 90, 115, 88, 120]
     for i, p in enumerate(prices):
@@ -93,17 +93,17 @@ def test_on_bars_dispatches_single_symbol_to_on_bar(name):
             assert o.symbol == "SPY"
 
 
-def test_symbol_convenience_and_factory_aliases():
-    # symbols= is canonical; symbol= is the back-compat alias; self.symbol reads
-    # the single configured symbol either way.
+def test_symbol_convenience():
+    # self.symbol reads the single configured symbol; a bare string passed to
+    # symbols= is tolerated as a one-element universe.
     a = build_strategy("buy_and_hold", symbols=["SPY"])
-    b = build_strategy("buy_and_hold", symbol="SPY")
+    b = build_strategy("buy_and_hold", symbols="SPY")
     assert a.symbols == b.symbols == ["SPY"]
     assert a.symbol == b.symbol == "SPY"
 
 
 def test_two_symbol_stub_receives_multi_key_bars():
-    # Phase 1 acceptance: a trivial 2-symbol strategy can be constructed and its
+    # A trivial 2-symbol strategy can be constructed and its
     # on_bars receives a 2-key bars dict, emitting one self-identifying order per
     # symbol. self.symbol is ambiguous and must raise.
     class TwoSymbolStub(BaseStrategy):

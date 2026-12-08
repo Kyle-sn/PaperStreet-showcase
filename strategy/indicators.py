@@ -66,6 +66,55 @@ class RollingWindow:
         return len(self._values)
 
 
+class SimpleATR:
+    """
+    Simple-mean Average True Range: a finite-memory ATR, deliberately NOT the
+    classic Wilder/exponential smoothing.
+
+    True range per bar is max(high-low, |high-prev_close|, |low-prev_close|);
+    `value` is the plain mean of the last `period` true ranges (backed by
+    RollingWindow, so memory is O(period) regardless of run length). This
+    matters beyond style: the live loop's warm-up
+    replays a fixed trailing window of bars after a restart, which only
+    reproduces pre-restart indicator state exactly if the indicator is a
+    pure function of the last N bars. Wilder's exponential smoothing carries
+    infinite history and would not converge back to the same value from a
+    finite replay — see docs/STRATEGY.md "State and Warm-Up".
+
+    Parameters
+    ----------
+    period : int
+        Number of trailing true-range values to average. Must be positive.
+    """
+
+    def __init__(self, period: int):
+        if period <= 0:
+            raise ValueError(f"period must be positive, got {period}")
+        self.period = period
+        self._true_ranges = RollingWindow(period)
+        self._prev_close: float | None = None
+
+    def update(self, high: float, low: float, close: float) -> None:
+        if self._prev_close is None:
+            tr = high - low
+        else:
+            tr = max(high - low, abs(high - self._prev_close), abs(low - self._prev_close))
+        self._true_ranges.append(tr)
+        self._prev_close = close
+
+    @property
+    def ready(self) -> bool:
+        """True once `period` true-range values have been observed."""
+        return self._true_ranges.ready
+
+    @property
+    def value(self) -> float | None:
+        """Current ATR, or None during warm-up."""
+        if not self.ready:
+            return None
+        return self._true_ranges.mean()
+
+
 class WilderRSI:
     """
     Streaming Wilder RSI with O(1) per-bar update and constant memory.

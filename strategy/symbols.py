@@ -3,8 +3,8 @@ symbols.py
 
 Shared symbol-set machinery for both strategy families (bar and quoting).
 
-A strategy instance now trades a *list* of symbols; single-symbol is the N=1
-case (see docs/MULTI_STRATEGY_REFACTOR.md → Decisions 1-4). `symbols` is the
+A strategy instance trades a *list* of symbols; single-symbol is the N=1
+case. `symbols` is the
 canonical attribute, set by the registry factory at build time.
 
 `symbol` is a backward-compatible convenience for the single-symbol case: it

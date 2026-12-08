@@ -1,0 +1,14 @@
+[Unit]
+Description=Run the PaperStreet canary parity job at 3:45pm Central, Mon-Fri
+
+# 15:45 CT is after paperstreet-trading-stop.timer's 15:30 CT engine
+# shutdown and after both the 15:50 ET flatten and the 16:05 ET EOD invariant
+# check have already run inside that day's (now-stopped) engine processes --
+# the DB is quiescent (no engine writer) by the time this replay reads it,
+# and no Gateway connection is needed since this only replays cached bars.
+[Timer]
+OnCalendar=Mon..Fri *-*-* 15:45:00 America/Chicago
+Persistent=true
+
+[Install]
+WantedBy=timers.target

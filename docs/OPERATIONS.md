@@ -30,8 +30,9 @@ _Trimmed for this public mirror: account numbers, usernames, key paths, resource
 | Unit | Host | What it does | Failure impact |
 |---|---|---|---|
 | `gateway-ibc.service` | VM | Supervises IB Gateway + IBC; `Restart=always`, not boot-started | Gateway not restarted after a crash |
-| `paperstreet-engine.service` | VM | Supervises `run_live.py`; `Restart=always`, not boot-started | No new signals/orders; broker-side position unaffected |
-| `paperstreet-trading-{start,stop}.timer` | VM | Start/stop both services Mon–Fri 07:30/15:30 America/Chicago | Services don't come up (or don't go down) on schedule |
+| `paperstreet-engine@<instance>.service` | VM | Template unit: one supervised `run_live.py --instance <name>` per enabled `config/strategies/<name>.toml` (`canary_metronome`, `canary_zrevert`); `Restart=always`, not boot-started, no restart on exit 78 (bad config). Any uncaught crash alerts `engine_crashed` and hard-exits 1 so systemd restarts it | That instance stops signaling/ordering; broker-side position unaffected |
+| `paperstreet-parity.timer` | VM | Nightly `python -m backtesting.parity`: replays each harness instance's day from the DB and diffs it against the live signal ledger; `parity_diff` alert on any diff | A live-vs-backtest divergence goes unnoticed |
+| `paperstreet-trading-{start,stop}.timer` | VM | Start/stop Gateway and the engine fleet (`scripts/start_engines.sh`, which waits for Gateway's API socket first) Mon–Fri 07:30/15:30 America/Chicago | Services don't come up (or don't go down) on schedule |
 | `paperstreet-db-backup.timer` | VM | Nightly `scripts/backup_live_db.sh` (SQLite online backup → S3) | Backups go stale silently — failure isn't wired to Discord yet, only visible in `systemctl --failed`/journald |
 | `systemd-journal-upload.service` | VM | Ships the full journal to the Pi over Tailscale | Off-box logs and the heartbeat that rides them stop |
 | `systemd-journal-remote.socket`/`.service` | Pi | Receives the shipped journal (plain HTTP over the tailnet, `ufw`-restricted to the VM) | Log shipping and the dead-man's switch go blind |

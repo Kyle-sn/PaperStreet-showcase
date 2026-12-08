@@ -98,7 +98,7 @@ class BacktestConfig:
     duration: str = "5 Y"
     what_to_show: str = "TRADES"
 
-    starting_cash: float = 50_000.0
+    starting_cash: float = 100_000.0
     commission_per_share: float = 0.005
     commission_min: float = 1.0
     slippage_bps: float = 0.0

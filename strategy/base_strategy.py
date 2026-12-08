@@ -12,8 +12,8 @@ A strategy is a pure signal generator:
 
 Scope
 -----
-An instance trades a *list* of symbols; single-symbol is the N=1 case (see
-docs/MULTI_STRATEGY_REFACTOR.md). The general entry point is `on_bars`, which
+An instance trades a *list* of symbols; single-symbol is the N=1 case. The
+general entry point is `on_bars`, which
 receives one bar per symbol and returns the orders to submit. Single-symbol
 strategies need only implement `on_bar` — the base class dispatches `on_bars`
 to it when `len(symbols) == 1`, so a single-name strategy carries no per-symbol
@@ -51,6 +51,14 @@ class BaseStrategy(SymbolsMixin, ABC):
     """
 
     name: str = ""
+    # Trailing bars to replay (outputs discarded) on startup before the live
+    # cursor begins. 0 = no warm-up.
+    warmup_bars: int = 0
+    # True marks a harness/canary strategy (exempt from the normal research
+    # workflow; see docs/STRATEGY.md and the HARNESS_PREFIX registry
+    # convention). Any future performance-reporting or capital-allocation code
+    # must filter these out.
+    harness: bool = False
 
     # ------------------------------------------------------------------
     # Strategy interface — override on_bar (single-symbol) or on_bars (multi)
@@ -118,19 +126,23 @@ class BaseStrategy(SymbolsMixin, ABC):
 
     def buy(self, quantity: float, order_type: str = "MKT",
             limit_price: float | None = None, tif: str = "DAY",
-            symbol: str | None = None) -> OrderRequest:
+            role: str = "open", cancel_after_s: float | None = None,
+            blocking: bool = True, symbol: str | None = None) -> OrderRequest:
         return OrderRequest(
             action="BUY", quantity=quantity, order_type=order_type,
-            limit_price=limit_price, tif=tif,
+            limit_price=limit_price, tif=tif, role=role,
+            cancel_after_s=cancel_after_s, blocking=blocking,
             symbol=self.symbol if symbol is None else symbol, strategy=self.name,
         )
 
     def sell(self, quantity: float, order_type: str = "MKT",
              limit_price: float | None = None, tif: str = "DAY",
-             symbol: str | None = None) -> OrderRequest:
+             role: str = "open", cancel_after_s: float | None = None,
+             blocking: bool = True, symbol: str | None = None) -> OrderRequest:
         return OrderRequest(
             action="SELL", quantity=quantity, order_type=order_type,
-            limit_price=limit_price, tif=tif,
+            limit_price=limit_price, tif=tif, role=role,
+            cancel_after_s=cancel_after_s, blocking=blocking,
             symbol=self.symbol if symbol is None else symbol, strategy=self.name,
         )
 
@@ -146,3 +158,14 @@ class BaseStrategy(SymbolsMixin, ABC):
 
     def on_fill(self, action: str, quantity: float, price: float) -> None:
         """Called when an execution for this strategy is confirmed."""
+
+    def decision_state(self) -> dict:
+        """Return a JSON-serializable snapshot of this bar's decision inputs
+        (e.g. indicator values) for the signal ledger (`strategy_signals.
+        decision_state`). Called once per
+        bar, right after `on_bar`/`on_bars` returns, so it should reflect state
+        as of the bar just processed. This is the live-side comparison surface
+        the nightly parity job diffs against a backtest replay — a strategy
+        with internal state should override this; the default (empty) is fine
+        for a stateless strategy."""
+        return {}

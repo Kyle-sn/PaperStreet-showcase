@@ -1,0 +1,30 @@
+# canary_zrevert -- QQQ 5-min z-score
+# mean-reversion harness strategy. Real (if simple) signal-driven order flow
+# to complement canary_metronome's fixed schedule; still infrastructure
+# exercise, not alpha -- exempt from the normal 9-step research workflow.
+#
+# Client IDs: see the assignment table in docs/IBKR_NOTES.md (Client ID).
+
+instance = "canary_zrevert"
+enabled = true
+strategy = "canary_zrevert"
+symbols = ["QQQ"]
+bar_size = "5 mins"
+what_to_show = "TRADES"
+session_client_id = 5002
+orders_client_id = 102
+paper_only = true
+
+[params]
+sma_period = 24
+atr_period = 14
+entry_z = 2.0
+exit_z = 0.5
+atr_dollar_risk = 2000.0
+max_notional = 50000.0
+
+# Nightly parity job (backtesting/parity.py): "strict" means any diff on a
+# comparable bar (live/sim position agree) raises a parity_diff alert. Both
+# canaries run strict; there is no "advisory, no alert" mode.
+[parity]
+mode = "strict"
