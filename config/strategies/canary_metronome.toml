@@ -1,0 +1,28 @@
+# canary_metronome -- deterministic SPY
+# inventory-cycling harness strategy. Exercises live-trading infrastructure
+# (order types, cancels, working-order dedup, EOD flatten), not alpha.
+#
+# Client IDs: see the assignment table in docs/IBKR_NOTES.md (Client ID).
+
+instance = "canary_metronome"
+enabled = true
+strategy = "canary_metronome"
+symbols = ["SPY"]
+bar_size = "5 mins"
+what_to_show = "TRADES"
+session_client_id = 5001
+orders_client_id = 101
+paper_only = true
+
+[params]
+quantity = 10
+aggressive_offset = 0.002
+passive_offset = 0.002
+passive_cancel_after_s = 600.0
+probe_quantity = 1
+
+# Nightly parity job (backtesting/parity.py): "strict" means any diff on a
+# comparable bar (live/sim position agree) raises a parity_diff alert. Both
+# canaries run strict; there is no "advisory, no alert" mode.
+[parity]
+mode = "strict"

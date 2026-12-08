@@ -1,6 +1,6 @@
 # strategy/
 
-This directory contains all trading strategies. Each strategy inherits from `BaseStrategy`. A single-symbol strategy implements `on_bar`; the multi-symbol entry point is `on_bars` (the base class dispatches `on_bars` → `on_bar` when the instance trades one symbol). See `docs/STRATEGY.md` and `docs/MULTI_STRATEGY_REFACTOR.md`.
+This directory contains all trading strategies. Each strategy inherits from `BaseStrategy`. A single-symbol strategy implements `on_bar`; the multi-symbol entry point is `on_bars` (the base class dispatches `on_bars` → `on_bar` when the instance trades one symbol). See `docs/STRATEGY.md`.
 
 ---
 

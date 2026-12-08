@@ -7,6 +7,13 @@ name: Verify systemd units
 # they just must be verified in separate systemd-analyze calls, since both
 # host directories define a same-named paperstreet-check-drift.service/.timer
 # and loading both sets at once would collide.
+#
+# paperstreet-engine@.service (the per-instance template) is verified
+# separately from the rest of the VM
+# units: systemd-analyze verify may reject a bare `@.service` template (no
+# instance name to resolve %i against), so it's excluded from the general VM
+# glob and instead verified as an instantiated copy
+# (paperstreet-engine@canary_metronome.service).
 on:
   push:
     branches: [main]
@@ -26,6 +33,7 @@ jobs:
           for f in \
             /home/ubuntu/PaperStreet/.venv/bin/python \
             /home/ubuntu/PaperStreet/scripts/backup_live_db.sh \
+            /home/ubuntu/PaperStreet/scripts/start_engines.sh \
             /home/ubuntu/PaperStreet/deploy/check_drift.sh \
             /home/ubuntu/IBC/start-with-ssm.sh \
             /usr/local/bin/paperstreet-deadmans-switch.sh; do
@@ -34,7 +42,21 @@ jobs:
           sudo chown -R ubuntu:ubuntu /home/ubuntu
 
       - name: systemd-analyze verify -- VM units
-        run: sudo systemd-analyze verify deploy/vm/systemd/*.service deploy/vm/systemd/*.timer
+        run: |
+          set -euo pipefail
+          services=()
+          for f in deploy/vm/systemd/*.service; do
+            [[ "$(basename "$f")" == "paperstreet-engine@.service" ]] && continue
+            services+=("$f")
+          done
+          sudo systemd-analyze verify "${services[@]}" deploy/vm/systemd/*.timer
+
+      - name: systemd-analyze verify -- VM engine template (instantiated)
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          cp deploy/vm/systemd/paperstreet-engine@.service "$tmp/paperstreet-engine@canary_metronome.service"
+          sudo systemd-analyze verify "$tmp/paperstreet-engine@canary_metronome.service"
 
       - name: systemd-analyze verify -- Pi units
         run: sudo systemd-analyze verify deploy/pi/systemd/*.service deploy/pi/systemd/*.timer

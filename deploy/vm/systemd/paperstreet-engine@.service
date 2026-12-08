@@ -1,0 +1,25 @@
+[Unit]
+Description=PaperStreet live trading engine (instance %i)
+After=network-online.target gateway-ibc.service
+Wants=network-online.target gateway-ibc.service
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/PaperStreet
+Environment=PAPERSTREET_INSTANCE=%i
+ExecStart=/home/ubuntu/PaperStreet/.venv/bin/python run_live.py --instance %i
+Restart=always
+RestartSec=10
+
+# Matches CONFIG_EXIT_CODE in run_live.py: a bad config or a refused paper
+# guard exits 78 deliberately and
+# must not be crash-looped back into the same failure every 10s.
+RestartPreventExitStatus=78
+
+# No [Install] section: this unit is not boot-started. Instances are
+# started/stopped only by scripts/start_engines.sh (paperstreet-trading-start.
+# service) and paperstreet-trading-stop.service (trading-hours schedule), or
+# by hand (systemctl start/stop paperstreet-engine@<instance>.service).
+# Restart=always covers intra-window crashes only -- a deliberate
+# `systemctl stop` (issued by the stop timer) is never undone by it.

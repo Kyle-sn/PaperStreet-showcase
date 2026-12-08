@@ -21,8 +21,14 @@ from backtesting.result import BacktestResult
 from strategy.registry import build_strategy
 
 
-def run_backtest(config: BacktestConfig) -> BacktestResult:
-    """Run a single backtest end-to-end and return its result."""
+def run_backtest(config: BacktestConfig, signal_hook=None, trade_start=None) -> BacktestResult:
+    """Run a single backtest end-to-end and return its result.
+
+    `signal_hook`/`trade_start` are passed straight through to
+    `BacktestEngine` — the nightly
+    parity job is the one caller that uses them; every other caller omits
+    both and sees no behavior change.
+    """
     bars = load_bars(config)
 
     strategy = build_strategy(config.strategy_name, symbols=[config.symbol],
@@ -33,7 +39,8 @@ def run_backtest(config: BacktestConfig) -> BacktestResult:
         commission_min=config.commission_min,
         slippage_bps=config.slippage_bps,
     )
-    engine = BacktestEngine(bars, strategy, portfolio, broker, fill=config.fill)
+    engine = BacktestEngine(bars, strategy, portfolio, broker, fill=config.fill,
+                            signal_hook=signal_hook, trade_start=trade_start)
 
     strategy.on_start()
     try:

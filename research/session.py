@@ -39,8 +39,9 @@ As a context manager (auto-disconnects):
 
 Notes
 -----
-- Session uses RESEARCH_CLIENT_ID from connection_constants to avoid colliding
-  with live trading (LIVE_ENGINE_CLIENT_ID) or order connections (ORDERS_CLIENT_ID)
+- Session uses RESEARCH_CLIENT_ID from connection_constants by default, to avoid
+  colliding with live engine processes (per-instance IDs from config/strategies/)
+  or order connections (ORDERS_CLIENT_ID)
 - account is optional; if omitted, position and account value methods return None
 - Only one account can be subscribed to updates at a time (IB API limitation)
 - Session is not thread-safe for concurrent use across multiple threads
@@ -55,11 +56,13 @@ from utils.connection_constants import (
     BROKER_CONNECTION_IP,
     BROKER_CONNECTION_PORT,
     RESEARCH_CLIENT_ID,
-    LIVE_ENGINE_CLIENT_ID,
 )
 from utils.log_config import setup_logger
 
 logger = setup_logger(__name__)
+
+# Must stay well under RiskConfig.max_staleness_seconds (risk/gate.py).
+ACCOUNT_SUMMARY_POLL_SECONDS = 120.0
 
 
 class Session:
@@ -92,6 +95,7 @@ class Session:
         self._client_id = client_id if client_id is not None else RESEARCH_CLIENT_ID
         self._app = None
         self._thread = None
+        self._last_summary_request = 0.0
         self.market_data: MarketDataService = None
 
         self._connect()
@@ -219,6 +223,26 @@ class Session:
             return None
         return self._app.get_current_maintenance_margin()
 
+    def drain_persist_failures(self) -> list[dict]:
+        """Pop and return DB-write failures queued by the underlying IBApp's
+        callbacks (updatePortfolio/accountDownloadEnd) since the last drain.
+        See ib_app.py::_persist.
+        """
+        if self._app is None:
+            return []
+        return self._app.drain_persist_failures()
+
+    @property
+    def account_ids(self) -> list[str]:
+        """List of account IDs this connection can manage, from IBKR's
+        managedAccounts() callback (fires shortly after connect). Empty
+        before that callback arrives or if not connected. Used by the canary
+        paper-account guard (run_live.py::enforce_paper_guard).
+        """
+        if self._app is None:
+            return []
+        return list(self._app.account_ids)
+
     def get_last_heartbeat(self) -> float | None:
         """
         Return epoch seconds of the last account/portfolio update from TWS, or
@@ -228,6 +252,32 @@ class Session:
         if not self._account:
             return None
         return self._app.get_last_heartbeat()
+
+    def get_last_connection_ok(self) -> float | None:
+        """
+        Return epoch seconds of the last `currentTime` reply from TWS, or None
+        if no probe has been answered yet. Feeds the RiskGate liveness guard
+        via AccountState.from_session.
+        """
+        return self._app.get_last_connection_ok() if self._app else None
+
+    def poll_liveness(self):
+        """
+        Actively prove the connection is alive and refresh account data. Call
+        once per trading-loop iteration (<= ~60s apart).
+
+        IBKR pushes account values only when something changes, so on a quiet
+        account `reqAccountUpdates` goes silent and the RiskGate stale-data
+        guard would reject every order. Two probes cover that: a `currentTime`
+        round-trip every call, and a one-shot account summary at most every
+        ACCOUNT_SUMMARY_POLL_SECONDS (well inside the guard's threshold).
+        """
+        if self._app is None:
+            return
+        self._app.request_current_time()
+        if self._account and time.time() - self._last_summary_request >= ACCOUNT_SUMMARY_POLL_SECONDS:
+            self._app.request_account_summary(self._account)
+            self._last_summary_request = time.time()
 
     # ------------------------------------------------------------------
     # Connection state

@@ -51,19 +51,17 @@ def register_quoting_strategy(name: str | None = None) -> Callable[[T], T]:
     return _register(QUOTING_REGISTRY, name)
 
 
-def _resolve_symbols(symbols, symbol) -> list[str]:
-    """Normalize the symbol universe from the canonical `symbols=` or the
-    backward-compatible single `symbol=` alias into a list[str]."""
+def _resolve_symbols(symbols) -> list[str]:
+    """Normalize the `symbols=` argument into a list[str]."""
     if symbols is None:
-        # Back-compat: the pre-refactor factory took a single `symbol=`.
-        return [symbol] if symbol else []
+        return []
     if isinstance(symbols, str):
         return [symbols]  # tolerate a bare string passed to symbols=
     return list(symbols)
 
 
 def build_strategy(name: str, symbols: list[str] | None = None,
-                   params: dict | None = None, *, symbol: str | None = None):
+                   params: dict | None = None):
     """
     Instantiate a registered bar strategy by name.
 
@@ -73,11 +71,9 @@ def build_strategy(name: str, symbols: list[str] | None = None,
         Registered strategy name (the `name` class attribute).
     symbols : list[str], optional
         Symbol universe this instance trades. Single-symbol strategies pass a
-        one-element list (or use the `symbol=` alias below).
+        one-element list.
     params : dict, optional
         Constructor keyword arguments for the strategy.
-    symbol : str, optional (keyword-only)
-        Backward-compatible single-symbol alias for `symbols=[symbol]`.
 
     Returns
     -------
@@ -87,16 +83,16 @@ def build_strategy(name: str, symbols: list[str] | None = None,
     if name not in STRATEGY_REGISTRY:
         raise KeyError(f"Unknown strategy {name!r}. Registered: {sorted(STRATEGY_REGISTRY)}")
     strategy = STRATEGY_REGISTRY[name](**(params or {}))
-    strategy.symbols = _resolve_symbols(symbols, symbol)
+    strategy.symbols = _resolve_symbols(symbols)
     return strategy
 
 
 def build_quoting_strategy(name: str, symbols: list[str] | None = None,
-                           params: dict | None = None, *, symbol: str | None = None):
+                           params: dict | None = None):
     """Instantiate a registered quoting strategy by name (see build_strategy for
-    the `symbols=` / `symbol=` arguments)."""
+    the `symbols=` argument)."""
     if name not in QUOTING_REGISTRY:
         raise KeyError(f"Unknown quoting strategy {name!r}. Registered: {sorted(QUOTING_REGISTRY)}")
     strategy = QUOTING_REGISTRY[name](**(params or {}))
-    strategy.symbols = _resolve_symbols(symbols, symbol)
+    strategy.symbols = _resolve_symbols(symbols)
     return strategy

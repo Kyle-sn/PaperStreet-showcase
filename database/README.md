@@ -31,7 +31,7 @@ conn.close()
 |------|----------------|
 | `db.py` | `get_connection()`, `initialize_db()`, `get_db_path()` |
 | `schema.sql` | All `CREATE TABLE IF NOT EXISTS` DDL |
-| `market_data.py` | `upsert_bars()`, `get_bars()`, `get_latest_bar_date()`, `delete_bars_window()`, `validate_bars()` |
+| `market_data.py` | `upsert_bars()`, `get_bars()`, `delete_bars_window()`, `validate_bars()` |
 | `trading.py` | Orders, executions, signals |
 | `account.py` | Position and account snapshots |
 

@@ -13,6 +13,11 @@ each rule stays independently testable. See `docs/RISK.md`.
 Rule order (first reject wins): kill switch → connection liveness → daily loss
 limit → order size. Liveness precedes the loss limit so the loss limit only
 evaluates fresh PnL.
+
+A `role="reduce"` order is first checked by the gate's `ReduceValidationRule`,
+which runs before every rule because the rules let a reduce through a halt
+without re-checking it. A gate built without a validator has no way to prove a
+reduce claim, so it treats every reduce as an open.
 """
 
 from __future__ import annotations
@@ -20,12 +25,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from alerts import send_alert
+from risk.latch_store import LatchStore
 from risk.rules import (
     ConnectionLivenessRule,
     DailyLossLimitRule,
     KillSwitchRule,
     OrderSizeRule,
+    ReduceValidationRule,
     RiskDecision,
+    position_from_account_state,
+    working_reduce_quantity,
 )
 from utils.log_config import setup_logger
 
@@ -49,6 +58,13 @@ class RiskConfig:
 
     Real values are set in the private working repo; the numbers below are
     illustrative placeholders, not the actual deployed limits.
+
+    `latch_store`/`account`: when
+    `latch_store` is set, the kill switch and daily loss limit persist their
+    trips there, scoped to `account`, so a trip survives a restart and is
+    shared across every process pointed at the same account. `latch_store`
+    defaults to `None` (pure in-memory) so existing callers and tests are
+    unaffected.
     """
 
     max_order_shares: float | None = 1_000.0
@@ -56,26 +72,46 @@ class RiskConfig:
     max_staleness_seconds: float = 420.0
     daily_loss_limit: float = -10_000.0
     kill_switch_active: bool = False
+    latch_store: LatchStore | None = None
+    account: str = ""
 
 
 class RiskGate:
-    """Runs a list of `RiskRule`s; first rejection wins and is logged."""
+    """Runs a list of `RiskRule`s; first rejection wins and is logged.
 
-    def __init__(self, rules):
+    `reduce_validator` (a `ReduceValidationRule`) vets every `role="reduce"`
+    order before the rules see it; without one, reduces are treated as opens.
+    """
+
+    def __init__(self, rules, reduce_validator: ReduceValidationRule | None = None):
         self._rules = list(rules)
+        self._reduce_validator = reduce_validator
 
-    def check(self, order, contract, account_state) -> RiskDecision:
+    def check(self, order, contract, account_state, role: str = "open") -> RiskDecision:
+        if role == "reduce":
+            if self._reduce_validator is None:
+                logger.warning("RiskGate has no reduce validator; treating reduce as open")
+                role = "open"
+            else:
+                decision = self._reduce_validator.check(order, contract, account_state, role=role)
+                if not decision.approved:
+                    self._log_reject(order, contract, role, decision)
+                    return decision
         for rule in self._rules:
-            decision = rule.check(order, contract, account_state)
+            decision = rule.check(order, contract, account_state, role=role)
             if not decision.approved:
-                logger.warning(
-                    f"RiskGate REJECT|symbol={getattr(contract, 'symbol', '?')}"
-                    f"|action={getattr(order, 'action', '?')}"
-                    f"|qty={getattr(order, 'totalQuantity', '?')}"
-                    f"|rule={decision.rule}|reason={decision.reason}"
-                )
+                self._log_reject(order, contract, role, decision)
                 return decision
         return RiskDecision.approve()
+
+    @staticmethod
+    def _log_reject(order, contract, role, decision) -> None:
+        logger.warning(
+            f"RiskGate REJECT|symbol={getattr(contract, 'symbol', '?')}"
+            f"|action={getattr(order, 'action', '?')}"
+            f"|qty={getattr(order, 'totalQuantity', '?')}|role={role}"
+            f"|rule={decision.rule}|reason={decision.reason}"
+        )
 
     def rule(self, name: str):
         """Return the composed rule with `name`, or None. Lets callers reach the
@@ -103,13 +139,21 @@ class RiskGate:
             send_alert("kill_switch", reason)
 
 
-def build_risk_gate(config: RiskConfig | None = None) -> RiskGate:
-    """Assemble the default gate from a `RiskConfig`."""
+def build_risk_gate(config: RiskConfig | None = None,
+                    position_fn=position_from_account_state,
+                    working_reduce_qty_fn=working_reduce_quantity) -> RiskGate:
+    """Assemble the default gate from a `RiskConfig`. The two lookups feed the
+    reduce validator; override them to change the position key (e.g. conId)
+    or to test without a database."""
     config = config or RiskConfig()
     rules = [
-        KillSwitchRule(tripped=config.kill_switch_active),
+        KillSwitchRule(tripped=config.kill_switch_active, latch_store=config.latch_store,
+                       account=config.account),
         ConnectionLivenessRule(config.max_staleness_seconds),
-        DailyLossLimitRule(config.daily_loss_limit),
+        DailyLossLimitRule(config.daily_loss_limit, latch_store=config.latch_store,
+                           account=config.account),
         OrderSizeRule(config.max_order_shares, config.max_order_notional),
     ]
-    return RiskGate(rules)
+    validator = ReduceValidationRule(position_fn=position_fn,
+                                     working_reduce_qty_fn=working_reduce_qty_fn)
+    return RiskGate(rules, reduce_validator=validator)

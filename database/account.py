@@ -55,34 +55,3 @@ def save_account_snapshot(
             initial_margin, realized_pnl, unrealized_pnl,
         ))
         return cur.lastrowid
-
-
-def get_latest_account_snapshot(account: str) -> Optional[dict]:
-    sql = """
-        SELECT * FROM account_snapshots
-        WHERE account = ?
-        ORDER BY snapshot_at DESC
-        LIMIT 1
-    """
-    with get_connection() as conn:
-        row = conn.execute(sql, (account,)).fetchone()
-    return dict(row) if row else None
-
-
-def get_latest_positions(account: str) -> list[dict]:
-    """Return the most recent snapshot row for each symbol in an account."""
-    sql = """
-        SELECT p.*
-        FROM position_snapshots p
-        INNER JOIN (
-            SELECT symbol, MAX(snapshot_at) AS max_at
-            FROM position_snapshots
-            WHERE account = ?
-            GROUP BY symbol
-        ) latest ON p.symbol = latest.symbol AND p.snapshot_at = latest.max_at
-        WHERE p.account = ?
-        ORDER BY p.symbol
-    """
-    with get_connection() as conn:
-        rows = conn.execute(sql, (account, account)).fetchall()
-    return [dict(r) for r in rows]

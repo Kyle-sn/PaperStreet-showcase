@@ -12,6 +12,7 @@ See `docs/RISK.md` for the controls this layer enforces and their parameters.
 
 from risk.account_state import AccountState
 from risk.gate import RiskConfig, RiskGate, build_risk_gate
+from risk.latch_store import DbLatchStore, InMemoryLatchStore, LatchStore, current_trading_date
 from risk.rules import (
     ConnectionLivenessRule,
     DailyLossLimitRule,
@@ -32,4 +33,8 @@ __all__ = [
     "KillSwitchRule",
     "ConnectionLivenessRule",
     "DailyLossLimitRule",
+    "LatchStore",
+    "InMemoryLatchStore",
+    "DbLatchStore",
+    "current_trading_date",
 ]

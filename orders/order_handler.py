@@ -1,22 +1,57 @@
+import datetime
 import threading
 import time
+from typing import NamedTuple, Optional
 
 from ibapi.execution import ExecutionFilter
+from ibapi.order_cancel import OrderCancel
 
-from contracts.contract_handler import ContractHandler
+from alerts import send_alert
 from database import trading as _tdb
+from database.db import now_iso
 from ib_app import IBApp
-from orders import order_types
-from utils.connection_constants import *
+from utils.connection_constants import (
+    BROKER_CONNECTION_IP,
+    BROKER_CONNECTION_PORT,
+    EXECUTIONS_REQUEST_ID,
+    ORDERS_CLIENT_ID,
+)
 from utils.log_config import setup_logger
 
 logger = setup_logger(__name__)
 
 
-def connect_orders_handler():
+class PlacedOrder(NamedTuple):
+    """Result of place_order().
+
+    A plain tuple, so existing `status, db_id, ib_order_id, client_id,
+    placed_at = place_order(...)` unpacking works, with named-field access
+    (`result.db_id`) available too.
+
+    status : 'submitted' | 'rejected' | 'db_failed'
+    db_id : the local orders.id, or None if never persisted.
+    ib_order_id : the IB-assigned order id, or None if never submitted.
+    client_id : the placing connection's client id (set even on db_failed,
+        since the id was minted before the failing save).
+    placed_at : ISO timestamp of the app.placeOrder() call, or None if never
+        submitted.
+    """
+    status: str
+    db_id: Optional[int]
+    ib_order_id: Optional[int]
+    client_id: Optional[int]
+    placed_at: Optional[str]
+
+
+def connect_orders_handler(client_id: int = ORDERS_CLIENT_ID):
+    """Connect a dedicated IBApp for order placement on `client_id`.
+
+    Engine processes pass their config's `orders_client_id`; the default
+    (ORDERS_CLIENT_ID, the Master Client ID) is for ad-hoc callers.
+    """
     logger.info("Starting order handler connection...")
     app = IBApp()
-    app.connect(BROKER_CONNECTION_IP, BROKER_CONNECTION_PORT, ORDERS_CLIENT_ID)
+    app.connect(BROKER_CONNECTION_IP, BROKER_CONNECTION_PORT, client_id)
 
     thread = threading.Thread(target=app.run, daemon=True)
     thread.start()
@@ -35,17 +70,6 @@ def connect_orders_handler():
         "Check that no other process is using client ID 0 — see TWS "
         "Edit → Global Configuration → API → Active API Clients."
     )
-
-
-def request_next_valid_id(app):
-    """
-    Call this function to request from TWS the next valid ID that
-    can be used when placing an order.  After calling this function, the
-    nextValidId() event will be triggered, and the id returned is that next
-    valid ID. That ID will reflect any autobinding that has occurred (which
-    generates new IDs and increments the next valid ID therein).
-    """
-    app.reqIds(-1)
 
 
 def request_executions(app):
@@ -77,6 +101,9 @@ def reconcile_open_orders(app, symbol: str, timeout: float = 10) -> dict | None:
     Blocks up to `timeout` seconds for IBKR's openOrderEnd(); returns None on
     timeout (treated as "no working orders", the same as a clean start).
     """
+    # IBKR's reply is the source of truth: drop whatever this process
+    # accumulated so an entry that missed its terminal update can't linger.
+    app.open_orders.clear()
     app._open_order_end_event.clear()
     request_open_orders(app)
     if not app._open_order_end_event.wait(timeout):
@@ -89,31 +116,6 @@ def reconcile_open_orders(app, symbol: str, timeout: float = 10) -> dict | None:
     return matches[0]
 
 
-def request_completed_orders(app):
-    """
-    Call this function to request the completed orders. If apiOnly parameter
-    is true, then only completed orders placed from API are requested.
-    Each completed order will be fed back through the
-    completedOrder() function on the EWrapper.
-    """
-    app.reqCompletedOrders(True)
-
-
-def wait_for_next_id(app, timeout=10):
-    """
-    Since nextValidId arrives asynchronously, our thread must wait for it.
-    Checks nextOrderId directly to avoid consuming an ID during polling.
-    """
-    start = time.time()
-    while True:
-        if app.nextOrderId is not None:
-            return app.nextOrderId
-        if time.time() - start > timeout:
-            logger.error("Timed out waiting for nextValidId")
-            raise TimeoutError("Timed out waiting for nextValidId")
-        time.sleep(0.05)
-
-
 _UNSET = 1.7976931348623157e+308
 
 def _price(v):
@@ -122,25 +124,39 @@ def _price(v):
 
 
 def place_order(app, contract, order, strategy_name: str = None,
-                risk_gate=None, account_state=None) -> int:
+                risk_gate=None, account_state=None, role: str = "open",
+                blocking: bool = True, cancel_after_s: float | None = None,
+                signal_id: int | None = None) -> PlacedOrder:
     """
     Place an order and save it to the database.
 
-    Returns the local database id for the order row so callers can link
-    signals or other records to it.
+    Returns a `PlacedOrder` so callers
+    get the local db id, the IB order id (needed for a later cancel_order()
+    call), the placing client id, and the placement timestamp -- not just a
+    bare db id.
 
     Risk gating: when `risk_gate` is provided, the order is vetted by
     `risk_gate.check(order, contract, account_state)` BEFORE any order id is
     consumed, any trade group is assigned, or `app.placeOrder` is called. A
-    rejected order is neither persisted nor submitted, and this returns the
-    sentinel **-1** (distinct from 0, which signals a DB save failure on an
-    otherwise-submitted order). The gate logs the rejection reason. See
-    `risk/gate.py` and `docs/RISK.md`.
+    rejected order is neither persisted nor submitted, and this returns a
+    `PlacedOrder(status="rejected", ...)`. The gate logs the rejection reason.
+    See `risk/gate.py` and `docs/RISK.md`.
+
+    Fails closed on a DB save failure: if `save_order` raises, the order is
+    NOT submitted to IBKR and this returns `PlacedOrder(status="db_failed",
+    ...)` (once cancels/EOD checks/parity all depend on the orders table being
+    authoritative, a "submitted but unrecorded" order is worse than a
+    rejected signal the strategy will just re-evaluate next bar).
+
+    `role`/`blocking`/`cancel_after_s`/`signal_id` mirror the originating
+    OrderRequest (strategy/signal.py) -- `cancel_after_s` is resolved here to
+    an absolute `cancel_at` deadline so the DB-driven cancel scheduler
+    (`get_orders_due_for_cancel`) is restart-safe.
     """
     if risk_gate is not None:
-        decision = risk_gate.check(order, contract, account_state)
+        decision = risk_gate.check(order, contract, account_state, role=role)
         if not decision.approved:
-            return -1
+            return PlacedOrder("rejected", None, None, None, None)
 
     order_id = app.get_next_order_id()
 
@@ -158,6 +174,11 @@ def place_order(app, contract, order, strategy_name: str = None,
         logger.error(f"DB error assigning trade group for {contract.symbol}: {e}")
         trade_group_id = None
 
+    placed_at = now_iso()
+    cancel_at = None
+    if cancel_after_s is not None:
+        cancel_at = _iso_plus_seconds(placed_at, cancel_after_s)
+
     try:
         db_id = _tdb.save_order(
             symbol=contract.symbol,
@@ -174,20 +195,56 @@ def place_order(app, contract, order, strategy_name: str = None,
             ib_order_id=order_id,
             strategy_name=strategy_name,
             trade_group_id=trade_group_id,
+            client_id=app.clientId,
+            role=role,
+            blocking=blocking,
+            cancel_at=cancel_at,
+            signal_id=signal_id,
         )
     except Exception as e:
         logger.error(f"DB error saving order for {contract.symbol}: {e}")
-        db_id = 0
+        send_alert(
+            "order_db_save_failed",
+            f"{order.action} {order.totalQuantity} {contract.symbol} NOT submitted "
+            f"(order row failed to save): {e}",
+        )
+        return PlacedOrder("db_failed", None, None, app.clientId, None)
 
     app.placeOrder(order_id, contract, order)
-    return db_id
+    send_alert(
+        "order_submitted",
+        f"{order.action} {order.totalQuantity} {contract.symbol} submitted (order id {order_id})",
+        min_interval_s=0,
+    )
+    return PlacedOrder("submitted", db_id, order_id, app.clientId, placed_at)
 
 
-if __name__ == "__main__":
-    app = connect_orders_handler()
-    contract = ContractHandler.get_contract("SPY")
-    market_order = order_types.market_order("BUY", 2)
-    trailing_stop_limit_order = order_types.trailing_stop_limit_order("SELL", 1, 650, 0.50, 10)
+def _iso_plus_seconds(iso_ts: str, seconds: float) -> str:
+    """Add `seconds` to an ISO timestamp in database.db.now_iso()'s format."""
+    dt = datetime.datetime.strptime(iso_ts, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+        tzinfo=datetime.timezone.utc
+    )
+    dt += datetime.timedelta(seconds=seconds)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
 
-    place_order(app, contract, market_order)
-    place_order(app, contract, trailing_stop_limit_order)
+
+def cancel_order(app, ib_order_id: int) -> None:
+    """Cancel a working order by its IB-assigned order id.
+
+    Thin wrapper over EClient.cancelOrder, which as of ibapi 10.x requires an
+    OrderCancel() parameter object.
+    """
+    logger.info(f"Cancelling order ib_order_id={ib_order_id}")
+    app.cancelOrder(ib_order_id, OrderCancel())
+
+
+def cancel_due_orders(app) -> int:
+    """Cancel every working order of this connection's client past its
+    cancel_at deadline. Called once per live-loop iteration --
+    restart-safe since cancel_at is persisted in the orders table, not held in
+    memory. Returns the number of cancel requests sent.
+    """
+    due = _tdb.get_orders_due_for_cancel(app.clientId, now_iso())
+    for row in due:
+        cancel_order(app, row["ib_order_id"])
+    return len(due)

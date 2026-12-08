@@ -24,6 +24,8 @@ from strategy.registry import (
 # shipped are kept in the private working repo.)
 from strategy import benchmarks  # noqa: F401
 from strategy.parked import spy_short_reversal  # noqa: F401
+from strategy.canary import canary_metronome  # noqa: F401
+from strategy.canary import canary_zrevert  # noqa: F401
 
 __all__ = [
     "BaseStrategy",

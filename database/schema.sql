@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS orders (
     ib_order_id        INTEGER,
     ib_perm_id         INTEGER,
     ib_parent_id       INTEGER,
+    -- The API client ID that placed this order. Nullable, not UNIQUE with
+    -- ib_order_id: IBKR resets ib_order_id to 1 on every Gateway restart, so
+    -- (client_id, ib_order_id) legitimately repeats across days by design.
+    -- Pre-Phase-2 history is backfilled to 0 (see migrate_orders_client_id).
+    client_id          INTEGER,
     symbol             TEXT NOT NULL,
     sec_type           TEXT NOT NULL DEFAULT 'STK',
     action             TEXT NOT NULL CHECK(action IN ('BUY', 'SELL')),
@@ -61,9 +66,30 @@ CREATE TABLE IF NOT EXISTS orders (
     strategy_name      TEXT,
     -- Nullable link to the logical trade (trades.trade_group_id) this order belongs
     -- to. One logical trade = N order rows sharing a trade_group_id. Going-forward
-    -- only: historical orders are not backfilled (see MULTI_STRATEGY_REFACTOR.md
-    -- Open Decision #1). Kept nullable here; tightened in a later phase.
+    -- only: historical orders are not backfilled (reconstructing past groups
+    -- by matching buys/sells is lossy), so the column stays nullable.
     trade_group_id     TEXT,
+    -- 'open' (may increase exposure) or 'reduce' (only ever flattens) — mirrors
+    -- OrderRequest.role (strategy/signal.py). Drives the kill-switch-allows-
+    -- flatten exception and the working-order guard. Rows that predate this
+    -- column are backfilled to 'open' (accurate: no flatten-role concept
+    -- existed before it).
+    role               TEXT NOT NULL DEFAULT 'open' CHECK(role IN ('open', 'reduce')),
+    -- Whether a working (non-terminal) copy of this order should suppress a new
+    -- same-symbol 'open'-role signal (the working-order guard). Mirrors
+    -- OrderRequest.blocking. Rows that predate this column are backfilled to 1
+    -- (accurate: the earlier same-action dedup treated every order as
+    -- blocking).
+    blocking           INTEGER NOT NULL DEFAULT 1,
+    -- ISO timestamp at which the live loop's DB-driven cancel scheduler should
+    -- cancel this order if it is still non-terminal. NULL = never auto-cancel.
+    -- Mirrors OrderRequest.cancel_after_s, resolved to an absolute deadline at
+    -- placement time so the scheduler is restart-safe.
+    cancel_at          TEXT,
+    -- Nullable link to the strategy_signals row that produced this
+    -- order — the parity job's comparison surface. Going-forward only, like
+    -- trade_group_id above.
+    signal_id          INTEGER REFERENCES strategy_signals(id),
     created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
@@ -71,6 +97,8 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE INDEX IF NOT EXISTS idx_orders_ib_order_id  ON orders(ib_order_id);
 CREATE INDEX IF NOT EXISTS idx_orders_symbol       ON orders(symbol, created_at);
 CREATE INDEX IF NOT EXISTS idx_orders_trade_group  ON orders(trade_group_id);
+CREATE INDEX IF NOT EXISTS idx_orders_client_ib_order_id ON orders(client_id, ib_order_id);
+CREATE INDEX IF NOT EXISTS idx_orders_cancel_at    ON orders(cancel_at) WHERE cancel_at IS NOT NULL;
 
 -- ------------------------------------------------------------
 -- Trades (logical trades / trade groups)
@@ -81,7 +109,7 @@ CREATE INDEX IF NOT EXISTS idx_orders_trade_group  ON orders(trade_group_id);
 -- order opens a new group or joins the open one. status transitions open->closed
 -- when executions confirm the group is flat (net filled shares return to 0).
 -- 'partial'/'broken' are reserved for future multi-leg atomicity handling
--- (Open Decision #4) — nothing emits them yet.
+-- (policy undecided; see docs/ROADMAP.md Backlog) — nothing emits them yet.
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS trades (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -108,6 +136,9 @@ CREATE TABLE IF NOT EXISTS executions (
     order_id            INTEGER REFERENCES orders(id),
     ib_exec_id          TEXT UNIQUE,
     ib_order_id         INTEGER,
+    -- The API client ID that owns the order this fill belongs to. See the
+    -- matching column on orders for the reset/backfill notes.
+    client_id           INTEGER,
     account             TEXT,
     symbol              TEXT NOT NULL,
     sec_type            TEXT NOT NULL DEFAULT 'STK',
@@ -122,6 +153,10 @@ CREATE TABLE IF NOT EXISTS executions (
     liquidation         INTEGER NOT NULL DEFAULT 0,
     exchange            TEXT,
     executed_at         TEXT NOT NULL,
+    -- Set only on a synthetic, non-fill row (e.g. the QQQ 999-share
+    -- demo-position baseline correction) -- NULL for every real IBKR fill, so the row is
+    -- clearly labeled rather than looking like a real trade in a future audit.
+    note                TEXT,
     created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
@@ -177,18 +212,79 @@ CREATE INDEX IF NOT EXISTS idx_account_snapshots
 -- Every signal (including None / no-op) emitted by a strategy.
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS strategy_signals (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    strategy_name TEXT NOT NULL,
-    symbol        TEXT NOT NULL,
-    action        TEXT CHECK(action IN ('BUY', 'SELL')),
-    quantity      INTEGER,
-    bar_datetime  TEXT,
-    bar_close     REAL,
-    executed      INTEGER NOT NULL DEFAULT 0,
-    order_id      INTEGER REFERENCES orders(id),
-    signal_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy_name   TEXT NOT NULL,
+    symbol          TEXT NOT NULL,
+    action          TEXT CHECK(action IN ('BUY', 'SELL')),
+    quantity        INTEGER,
+    bar_datetime    TEXT,
+    bar_close       REAL,
+    executed        INTEGER NOT NULL DEFAULT 0,
+    order_id        INTEGER REFERENCES orders(id),
+    -- Config instance name (utils/engine_config.py::StrategyConfig.instance)
+    -- and the orders-connection client id that (would) place this signal's
+    -- order — lets the nightly parity job and any multi-instance query scope
+    -- to one running engine process without joining through orders.
+    instance        TEXT,
+    client_id       INTEGER,
+    -- The bar's *end* time (start + bar_size), matching BarFeed's cursor
+    -- semantics (market_data/bar_feed.py) — distinct from bar_datetime, which
+    -- is the bar's start and predates the intraday bar feed.
+    bar_end         TEXT,
+    -- JSON snapshot from BaseStrategy.decision_state() as of this bar — the
+    -- nightly parity job's live-vs-backtest comparison surface.
+    decision_state  TEXT,
+    -- Set when a signal was produced but not submitted (working-order guard,
+    -- risk-gate rejection, ...); NULL means either no signal (action IS NULL)
+    -- or a signal that was submitted.
+    suppressed_reason TEXT,
+    signal_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_strategy_signals
     ON strategy_signals(strategy_name, symbol, signal_at);
+CREATE INDEX IF NOT EXISTS idx_strategy_signals_instance
+    ON strategy_signals(instance, bar_end);
+
+-- ------------------------------------------------------------
+-- Risk Latches
+-- Shared, persisted state for sticky risk-gate rules (kill switch, daily
+-- loss limit) so a trip survives a process restart and is visible across
+-- every engine process sharing an account (several engine processes are
+-- the concurrent-writer trigger documented in DATA_MODEL.md's SQLite
+-- migration section).
+-- trading_date is '' for latches that are not date-scoped: the kill switch
+-- never auto-expires, while the daily loss limit is scoped to one ET
+-- trading date and a new date is simply a new, untripped row -- no expiry
+-- logic needed.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS risk_latches (
+    name         TEXT NOT NULL,
+    account      TEXT NOT NULL DEFAULT '',
+    trading_date TEXT NOT NULL DEFAULT '',
+    tripped      INTEGER NOT NULL DEFAULT 0,
+    reason       TEXT,
+    actor        TEXT,
+    updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (name, account, trading_date)
+);
+
+-- ------------------------------------------------------------
+-- Risk Latch Events (append-only audit trail)
+-- One row per trip/reset, independent of risk_latches' current-state row --
+-- kept even after a later event overwrites that row's state.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS risk_latch_events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL,
+    account      TEXT NOT NULL DEFAULT '',
+    trading_date TEXT NOT NULL DEFAULT '',
+    event        TEXT NOT NULL CHECK(event IN ('trip', 'reset')),
+    reason       TEXT,
+    actor        TEXT NOT NULL DEFAULT 'system',
+    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_risk_latch_events
+    ON risk_latch_events(name, account, trading_date, created_at);
 
