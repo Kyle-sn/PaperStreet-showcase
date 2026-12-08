@@ -2,7 +2,6 @@ import sys
 import os
 
 import pytest
-from decimal import Decimal
 from unittest.mock import MagicMock
 from ibapi.contract import Contract
 

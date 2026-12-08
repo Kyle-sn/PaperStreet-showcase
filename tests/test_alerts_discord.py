@@ -34,7 +34,8 @@ class _FakeResponse:
 
 def test_no_webhook_configured_does_not_raise(monkeypatch):
     monkeypatch.setattr(discord_module, "_get_webhook_url", lambda: None)
-    send_alert("kind", "message")  # must not raise
+    thread = send_alert("kind", "message")  # must not raise
+    thread.join(timeout=2)
 
 
 def test_sends_expected_payload_to_the_webhook_url(monkeypatch):
@@ -47,7 +48,8 @@ def test_sends_expected_payload_to_the_webhook_url(monkeypatch):
 
     monkeypatch.setattr(discord_module.urllib.request, "urlopen", fake_urlopen)
 
-    send_alert("kill_switch", "position reconciliation divergence for SPY")
+    thread = send_alert("kill_switch", "position reconciliation divergence for SPY")
+    thread.join(timeout=2)
 
     assert len(calls) == 1
     url, body, headers, timeout = calls[0]
@@ -64,9 +66,11 @@ def test_repeat_alert_within_window_is_suppressed(monkeypatch):
     monkeypatch.setattr(discord_module.urllib.request, "urlopen",
                         lambda request, timeout: calls.append(1) or _FakeResponse())
 
-    send_alert("kind", "first", min_interval_s=300)
-    send_alert("kind", "second", min_interval_s=300)
+    thread = send_alert("kind", "first", min_interval_s=300)
+    thread.join(timeout=2)
+    second = send_alert("kind", "second", min_interval_s=300)
 
+    assert second is None
     assert len(calls) == 1
 
 
@@ -76,10 +80,25 @@ def test_different_kinds_are_not_rate_limited_against_each_other(monkeypatch):
     monkeypatch.setattr(discord_module.urllib.request, "urlopen",
                         lambda request, timeout: calls.append(1) or _FakeResponse())
 
-    send_alert("kind_a", "message", min_interval_s=300)
-    send_alert("kind_b", "message", min_interval_s=300)
+    thread_a = send_alert("kind_a", "message", min_interval_s=300)
+    thread_b = send_alert("kind_b", "message", min_interval_s=300)
+    thread_a.join(timeout=2)
+    thread_b.join(timeout=2)
 
     assert len(calls) == 2
+
+
+def test_instance_env_var_prefixes_the_message(monkeypatch):
+    monkeypatch.setenv("PAPERSTREET_INSTANCE", "canary_metronome")
+    monkeypatch.setattr(discord_module, "_get_webhook_url", lambda: "https://discord.example/webhook")
+    calls = []
+    monkeypatch.setattr(discord_module.urllib.request, "urlopen",
+                        lambda request, timeout: calls.append(request.data) or _FakeResponse())
+
+    thread = send_alert("kind", "message")
+    thread.join(timeout=2)
+
+    assert b"[canary_metronome] message" in calls[0]
 
 
 def test_a_failed_send_does_not_raise(monkeypatch):
@@ -90,4 +109,5 @@ def test_a_failed_send_does_not_raise(monkeypatch):
 
     monkeypatch.setattr(discord_module.urllib.request, "urlopen", raising_urlopen)
 
-    send_alert("kind", "message")  # must not raise
+    thread = send_alert("kind", "message")  # must not raise
+    thread.join(timeout=2)

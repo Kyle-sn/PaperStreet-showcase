@@ -1,3 +1,4 @@
+import collections
 import threading
 import time
 from decimal import Decimal
@@ -18,6 +19,8 @@ from ibapi.wrapper import EWrapper
 from alerts import send_alert
 from database import account as _adb
 from database import trading as _tdb
+from database.db import is_lock_error
+from utils.connection_constants import ACCOUNT_SUMMARY_REQUEST_ID, HISTORICAL_DATA_REQUEST_ID
 from utils.log_config import setup_logger
 
 logger = setup_logger(__name__)
@@ -68,6 +71,13 @@ class IBApp(EWrapper, EClient):
         # pre-trade when account data has gone stale. None until the first
         # update arrives — treated downstream as "not confirmed live".
         self._last_heartbeat = None
+        # Epoch seconds of the most recent `currentTime` reply. Unlike the
+        # account heartbeat, IBKR sends nothing unprompted on a quiet account,
+        # so this is only fresh if something calls request_current_time().
+        self._last_connection_ok = None
+        # One-shot account-summary poll state (request_account_summary).
+        self._summary_active = False
+        self._summary_pnl_tags_seen = set()
         # Keyed by symbol (str). Each value is a dict:
         # {
         #   "position": float,       — net shares held (negative = short)
@@ -82,6 +92,11 @@ class IBApp(EWrapper, EClient):
         self.positions: dict[str, dict] = {}
         self.historical_data = []
         self._historical_data_event = threading.Event()
+        # (error_code, error_string) of the IBKR error that rejected the
+        # in-flight historical request, or None. A rejected request never gets
+        # historicalDataEnd, so error() sets the event too and the caller reads
+        # this to tell a rejection from a timeout or an empty reply.
+        self.historical_data_error: tuple[int, str] | None = None
         # Keyed by ib_order_id (this session's client-assigned order id).
         # Populated by openOrder() -- fed on demand by reqOpenOrders(), and
         # also on any unsolicited replay IBKR does after reconnecting. Used
@@ -89,6 +104,71 @@ class IBApp(EWrapper, EClient):
         # can't see a still-working order in its own memory, only IBKR knows.
         self.open_orders: dict[int, dict] = {}
         self._open_order_end_event = threading.Event()
+        # DB writes made from IBKR callbacks (see _persist()) never drop
+        # silently on failure: they're logged, queued here for run_live.py to
+        # alert on each loop iteration, and -- for order/execution writes,
+        # which have a cheap re-request -- flag a resync so the DB self-heals
+        # instead of staying wrong until the next unrelated callback happens
+        # to touch the same row.
+        self._persist_failures_lock = threading.Lock()
+        self._persist_failures: collections.deque = collections.deque(maxlen=1000)
+        self.resync_orders = False
+        self.resync_executions = False
+        # Populated by managedAccounts() shortly after connect. Read by
+        # Session.account_ids for the canary paper-account guard.
+        self.account_ids: list[str] = []
+
+    def _is_foreign_callback(self, client_id) -> bool:
+        """True if `client_id`, as reported directly by an IBKR order/execution
+        callback, does not match this connection's own `self.clientId`.
+
+        Relevant if this connection holds Gateway's Master API Client ID
+        (a GUI-only Gateway setting, so which client holds it can't be read
+        from config; see docs/IBKR_NOTES.md): the Master Client ID can receive callbacks for
+        every API client's orders, not just its own, once a second engine
+        process is connected. A mismatch means the event belongs to another
+        process and must not be written to this connection's registry/DB
+        view. `None` on either side (not yet connected, or an older callback
+        shape that doesn't report a client id) means "unknown" rather than
+        "foreign" -- only skip on a positive mismatch, never guess.
+        """
+        if self.clientId is None or client_id is None:
+            return False
+        return client_id != self.clientId
+
+    def _persist(self, kind: str, fn) -> None:
+        """Run a DB write triggered by an IBKR callback without letting a
+        failure vanish into a bare `except: log`.
+
+        `fn` is a zero-arg callable (a closure over the callback's locals).
+        On failure: logs, queues the failure for run_live.py's per-iteration
+        drain+alert (`sqlite_busy` if it's lock contention, `db_write_failed`
+        otherwise -- see database/db.py::is_lock_error), and for `kind` in
+        {"order", "execution"} sets a resync flag so the next loop iteration
+        re-requests IBKR's own state (reqOpenOrders/reqExecutions) rather than
+        leaving the DB permanently wrong. "position"/"account"/"commission"
+        writes have no cheap re-request; they're logged+queued only.
+        """
+        try:
+            fn()
+        except Exception as e:
+            locked = is_lock_error(e)
+            logger.error(f"DB write failed|kind={kind}|locked={locked}|error={e}")
+            with self._persist_failures_lock:
+                self._persist_failures.append(
+                    {"kind": kind, "error": str(e), "locked": locked, "at": time.time()}
+                )
+            if kind == "order":
+                self.resync_orders = True
+            elif kind == "execution":
+                self.resync_executions = True
+
+    def drain_persist_failures(self) -> list[dict]:
+        """Pop and return every queued _persist() failure since the last drain."""
+        with self._persist_failures_lock:
+            failures = list(self._persist_failures)
+            self._persist_failures.clear()
+        return failures
 
     def nextValidId(self, order_id: int):
         """"
@@ -106,7 +186,10 @@ class IBApp(EWrapper, EClient):
             self.nextOrderId += 1
             return oid
 
-    def error(self, req_id, error_code, error_string, *args):
+    def error(self, req_id, error_time, error_code, error_string,
+              advanced_order_reject_json=""):
+        # ibapi 10.x inserted errorTime (epoch ms) after reqId; the pre-10.x
+        # (reqId, errorCode, errorString) shape shifts every field by one.
         IBKR_INFO_CODES = {
             2104: "Market data farm connection is OK",
             2106: "HMDS data farm connection is OK",
@@ -122,7 +205,14 @@ class IBApp(EWrapper, EClient):
             else:
                 logger.info(f"{IBKR_INFO_CODES[error_code]}")
         else:
-            logger.error(f"req_id={req_id}|error_code={error_code}|error_string={error_string}|args={args}")
+            logger.error(f"req_id={req_id}|error_code={error_code}|error_string={error_string}|"
+                         f"error_time={error_time}|advanced_reject={advanced_order_reject_json}")
+
+            # 2100-2199 are IBKR's non-fatal warnings (e.g. 2188: bars are still
+            # delivered, just delayed), so only other codes end the request.
+            if req_id == HISTORICAL_DATA_REQUEST_ID and not 2100 <= error_code < 2200:
+                self.historical_data_error = (error_code, error_string)
+                self._historical_data_event.set()
             # A handful of order-submission errors are terminal rejections that
             # IBKR validates and rejects before the order ever enters the book,
             # so orderStatus never fires and update_order_status_by_ib_id()
@@ -140,13 +230,14 @@ class IBApp(EWrapper, EClient):
                 # update_order_status_by_ib_id() is a no-op if no DB row with
                 # that ib_order_id exists (e.g. req_id is really an unrelated
                 # market-data/historical-data request id).
-                _tdb.update_order_status_by_ib_id(
+                self._persist("order", lambda: _tdb.update_order_status_by_ib_id(
                     ib_order_id=req_id,
+                    client_id=self.clientId,
                     status="REJECTED",
                     filled_quantity=0,
                     remaining_quantity=0,
                     why_held=error_string,
-                )
+                ))
                 # A hard rejection the engine can't recover from (DEPLOYMENT.md
                 # 7.3) -- distinct from a RiskGate rejection, which is the gate
                 # working as designed and already handled by the next bar.
@@ -155,6 +246,60 @@ class IBApp(EWrapper, EClient):
                     f"order {req_id} rejected (code {error_code}): {error_string}",
                 )
 
+    def managedAccounts(self, accounts_list: str):
+        """
+        Receives the comma-separated list of accounts this connection can manage.
+        Fires shortly after connect. Stored for Session.account_ids, used by the
+        canary paper-account guard (run_live.py::enforce_paper_guard).
+        """
+        logger.info(f"managedAccounts={accounts_list}")
+        self.account_ids = [a.strip() for a in accounts_list.split(",") if a.strip()]
+
+    # Summary tags that map onto the same `self.account` keys updateAccountValue
+    # fills. RealizedPnL/UnrealizedPnL are not plain summary tags; they arrive
+    # through the `$LEDGER:USD` group.
+    _SUMMARY_TAG_TO_ACCOUNT_KEY = {
+        "NetLiquidation": "net_liquidation",
+        "GrossPositionValue": "gross_position_value",
+        "BuyingPower": "buying_power",
+        "ExcessLiquidity": "excess_liquidity",
+        "MaintMarginReq": "maintenance_margin",
+        "InitMarginReq": "initial_margin",
+        "RealizedPnL": "realized_pnl",
+        "UnrealizedPnL": "unrealized_pnl",
+    }
+    ACCOUNT_SUMMARY_TAGS = (
+        "NetLiquidation,GrossPositionValue,BuyingPower,ExcessLiquidity,"
+        "MaintMarginReq,InitMarginReq,$LEDGER:USD"
+    )
+
+    def request_current_time(self):
+        """Ask IBKR for its clock; the `currentTime` reply stamps the
+        connection-liveness probe. Cheap and not subject to pacing limits."""
+        self.reqCurrentTime()
+
+    def currentTime(self, time_: int):
+        with self._account_lock:
+            self._last_connection_ok = time.time()
+
+    def get_last_connection_ok(self) -> float | None:
+        """Epoch seconds of the last `currentTime` reply, or None if none yet.
+        Used by the RiskGate connection-liveness guard."""
+        with self._account_lock:
+            return self._last_connection_ok
+
+    def request_account_summary(self, account: str):
+        """Poll a one-shot account summary. IBKR pushes account values only on
+        change, so a quiet account never refreshes the `reqAccountUpdates`
+        subscription; this forces a fresh snapshot (see accountSummaryEnd).
+        Cancels a still-outstanding earlier request first, since IBKR caps
+        concurrent summary subscriptions."""
+        if self._summary_active:
+            self.cancelAccountSummary(ACCOUNT_SUMMARY_REQUEST_ID)
+        self._summary_pnl_tags_seen = set()
+        self._summary_active = True
+        self.reqAccountSummary(ACCOUNT_SUMMARY_REQUEST_ID, "All", self.ACCOUNT_SUMMARY_TAGS)
+
     def accountSummary(self, req_id: int, account: str, tag: str, value: str, currency: str):
         """
         Receives the account information. This method will receive the account information just as it
@@ -162,12 +307,34 @@ class IBApp(EWrapper, EClient):
         """
         logger.info(f"req_id={req_id}|account={account}|tag={tag}|value={value}|currency={currency}")
 
+        key = self._SUMMARY_TAG_TO_ACCOUNT_KEY.get(tag)
+        if key is None or currency != "USD":
+            return
+        try:
+            number = float(value)
+        except ValueError:
+            return
+        with self._account_lock:
+            self.account[key] = number
+        if tag in ("RealizedPnL", "UnrealizedPnL"):
+            self._summary_pnl_tags_seen.add(tag)
+
     def accountSummaryEnd(self, req_id: int):
         """
         Notifies when all the accounts’ information has been received. Requires TWS 967+ to receive
         accountSummaryEnd in linked account structures.
         """
         logger.info(f"req_id={req_id}")
+        # A completed snapshot is as good as an updateAccountValue push for
+        # "account data is fresh". Cancel it: IBKR otherwise keeps streaming
+        # the summary and counts it against the concurrent-subscription cap.
+        with self._account_lock:
+            self._last_heartbeat = time.time()
+        self._summary_active = False
+        self.cancelAccountSummary(req_id)
+        missing = {"RealizedPnL", "UnrealizedPnL"} - self._summary_pnl_tags_seen
+        if missing:
+            logger.warning(f"Account summary lacked {sorted(missing)}; PnL not refreshed by this poll")
 
     def updateAccountValue(self, key: str, val: str, currency: str, account_name: str):
         """
@@ -209,9 +376,6 @@ class IBApp(EWrapper, EClient):
 
     def get_current_maintenance_margin(self) -> float | None:
         return self._get_account_value("maintenance_margin")
-
-    def get_current_initial_margin(self) -> float | None:
-        return self._get_account_value("initial_margin")
 
     def get_realized_pnl(self) -> float | None:
         return self._get_account_value("realized_pnl")
@@ -258,22 +422,19 @@ class IBApp(EWrapper, EClient):
                     "realized_pnl": realized_pnl,
                 }
 
-        try:
-            _adb.save_position_snapshot(
-                account=account_name,
-                symbol=symbol,
-                position=pos_float,
-                sec_type=contract.secType,
-                currency=contract.currency,
-                con_id=contract.conId if contract.conId else None,
-                market_price=market_price,
-                market_value=market_value,
-                average_cost=average_cost,
-                unrealized_pnl=unrealized_pnl,
-                realized_pnl=realized_pnl,
-            )
-        except Exception as e:
-            logger.error(f"DB error saving position snapshot for {symbol}: {e}")
+        self._persist("position", lambda: _adb.save_position_snapshot(
+            account=account_name,
+            symbol=symbol,
+            position=pos_float,
+            sec_type=contract.secType,
+            currency=contract.currency,
+            con_id=contract.conId if contract.conId else None,
+            market_price=market_price,
+            market_value=market_value,
+            average_cost=average_cost,
+            unrealized_pnl=unrealized_pnl,
+            realized_pnl=realized_pnl,
+        ))
 
     def get_position(self, symbol: str) -> float:
         """
@@ -292,27 +453,7 @@ class IBApp(EWrapper, EClient):
         Notifies when all the account’s information has finished.
         """
         logger.info("accountDownloadEnd")
-        try:
-            _adb.save_account_snapshot(account=account_name, **self.account)
-        except Exception as e:
-            logger.error(f"DB error saving account snapshot: {e}")
-
-    def position(self, account: str, contract: Contract, position: Decimal, avg_cost: float):
-        """
-        Provides the portfolio’s open positions. After the initial callback (only) of all positions,
-        the IBApi.EWrapper.positionEnd function will be triggered.
-
-        For futures, the exchange field will not be populated in the position callback as some
-        futures trade on multiple exchanges
-        """
-        logger.info(f"account={account}|contract={contract}|position={position}|avg_cost={avg_cost}")
-
-    def positionEnd(self):
-        """
-        Indicates all the positions have been transmitted. Only returned after the initial callback
-        of EWrapper.position.
-        """
-        logger.info("PositionEnd")
+        self._persist("account", lambda: _adb.save_account_snapshot(account=account_name, **self.account))
 
     def commissionAndFeesReport(self, commission_and_fees_report: CommissionAndFeesReport):
         """
@@ -327,15 +468,12 @@ class IBApp(EWrapper, EClient):
         """
         logger.info(commission_and_fees_report)
         r = commission_and_fees_report
-        try:
-            _tdb.update_execution_commission(
-                ib_exec_id=r.execId,
-                commission=r.commissionAndFees if r.commissionAndFees < 1e308 else None,
-                commission_currency=r.currency or None,
-                realized_pnl=r.realizedPNL if r.realizedPNL < 1e308 else None,
-            )
-        except Exception as e:
-            logger.error(f"DB error updating execution commission for {r.execId}: {e}")
+        self._persist("commission", lambda: _tdb.update_execution_commission(
+            ib_exec_id=r.execId,
+            commission=r.commissionAndFees if r.commissionAndFees < 1e308 else None,
+            commission_currency=r.currency or None,
+            realized_pnl=r.realizedPNL if r.realizedPNL < 1e308 else None,
+        ))
 
     def execDetails(self, req_id: int, contract: Contract, execution: Execution):
         """
@@ -343,8 +481,13 @@ class IBApp(EWrapper, EClient):
         """
         logger.info(f"req_id={req_id}|symbol={contract.symbol}|sec_type: {contract.secType}" +
                     f"|currency={contract.currency}|execution={execution}")
-        try:
-            order_db_id = _tdb.get_order_db_id(execution.orderId, ib_perm_id=execution.permId or None)
+        if self._is_foreign_callback(execution.clientId):
+            logger.debug(f"Ignoring execDetails for foreign client_id={execution.clientId}")
+            return
+        def _save():
+            order_db_id = _tdb.get_order_db_id(
+                execution.orderId, client_id=execution.clientId, ib_perm_id=execution.permId or None
+            )
             _tdb.save_execution(
                 symbol=contract.symbol,
                 side=execution.side,
@@ -360,9 +503,14 @@ class IBApp(EWrapper, EClient):
                 avg_price=execution.avgPrice,
                 liquidation=bool(execution.liquidation),
                 exchange=execution.exchange or None,
+                client_id=execution.clientId,
             )
-        except Exception as e:
-            logger.error(f"DB error saving execution for {contract.symbol}: {e}")
+        self._persist("execution", _save)
+        send_alert(
+            "execution_received",
+            f"Execution received for order {execution.orderId} ({execution.side} {execution.shares} {contract.symbol} @ {execution.price})",
+            min_interval_s=0,
+        )
 
     def execDetailsEnd(self, req_id: int):
         """
@@ -378,14 +526,24 @@ class IBApp(EWrapper, EClient):
         """
         logger.info(f"order_id={order_id}|contract={contract}|order={order}|order_state={order_state}")
 
+        if self._is_foreign_callback(order.clientId):
+            logger.debug(f"Ignoring openOrder for foreign client_id={order.clientId}")
+            return
+
         perm_id = order.permId or None
-        self.open_orders[order_id] = {
-            "symbol": contract.symbol,
-            "action": order.action,
-            "quantity": float(order.totalQuantity),
-            "perm_id": perm_id,
-            "status": order_state.status,
-        }
+        # open_orders holds working orders only: _has_working_order treats any
+        # non-terminal entry as blocking, so a terminal one left behind would
+        # suppress that symbol's signals for the rest of the process.
+        if order_state.status in _tdb.TERMINAL_ORDER_STATUSES:
+            self.open_orders.pop(order_id, None)
+        else:
+            self.open_orders[order_id] = {
+                "symbol": contract.symbol,
+                "action": order.action,
+                "quantity": float(order.totalQuantity),
+                "perm_id": perm_id,
+                "status": order_state.status,
+            }
 
         # Self-heal the DB row's status against IBKR's (broker is source of
         # truth, DEPLOYMENT.md §6.1) -- covers a row left stale by an unclean
@@ -393,12 +551,11 @@ class IBApp(EWrapper, EClient):
         # filled/remaining/avg_fill_price (only orderStatus()/execDetails()
         # do), so routing this through update_order_status's zero-defaults
         # would wipe a partially-filled order's recorded progress.
-        try:
-            db_id = _tdb.get_order_db_id(order_id, ib_perm_id=perm_id)
+        def _save():
+            db_id = _tdb.get_order_db_id(order_id, client_id=order.clientId, ib_perm_id=perm_id)
             if db_id is not None:
                 _tdb.update_order_status_only(db_id, status=order_state.status, ib_perm_id=perm_id)
-        except Exception as e:
-            logger.error(f"DB error reconciling open order ib_order_id={order_id}: {e}")
+        self._persist("order", _save)
 
     def openOrderEnd(self):
         """
@@ -418,26 +575,26 @@ class IBApp(EWrapper, EClient):
                     f"|avg_fill_price={avg_fill_price}|perm_id={perm_id}|parent_id={parent_id}" +
                     f"|last_fill_price={last_fill_price}|client_id={client_id}|why_held{why_held}" +
                     f"|mkt_cap_price={mkt_cap_price}")
-        try:
-            _tdb.update_order_status_by_ib_id(
-                ib_order_id=order_id,
-                status=status,
-                filled_quantity=float(filled),
-                remaining_quantity=float(remaining),
-                avg_fill_price=avg_fill_price if avg_fill_price else None,
-                last_fill_price=last_fill_price if last_fill_price else None,
-                ib_perm_id=perm_id if perm_id else None,
-                why_held=why_held if why_held else None,
-            )
-        except Exception as e:
-            logger.error(f"DB error updating order status for ib_order_id={order_id}: {e}")
-
-    def completedOrder(self, contract: Contract, order: Order,
-                       order_state: OrderState):
-        """
-        This function is called to feed in completed orders.
-        """
-        logger.info(f"contract={contract}|order={order}|order_state={order_state}")
+        if self._is_foreign_callback(client_id):
+            logger.debug(f"Ignoring orderStatus for foreign client_id={client_id}")
+            return
+        # A fill or cancel is reported here, and IBKR does not always follow it
+        # with an openOrder, so keep the working-order registry in step.
+        if status in _tdb.TERMINAL_ORDER_STATUSES:
+            self.open_orders.pop(order_id, None)
+        elif order_id in self.open_orders:
+            self.open_orders[order_id]["status"] = status
+        self._persist("order", lambda: _tdb.update_order_status_by_ib_id(
+            ib_order_id=order_id,
+            client_id=client_id,
+            status=status,
+            filled_quantity=float(filled),
+            remaining_quantity=float(remaining),
+            avg_fill_price=avg_fill_price if avg_fill_price else None,
+            last_fill_price=last_fill_price if last_fill_price else None,
+            ib_perm_id=perm_id if perm_id else None,
+            why_held=why_held if why_held else None,
+        ))
 
     def historicalData(self, reqId, bar):
         self.historical_data.append({

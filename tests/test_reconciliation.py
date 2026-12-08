@@ -5,7 +5,6 @@ executions table is the only input, and run_daily_reconciliation() is exercised
 against a fake session/risk_gate.
 """
 
-import pytest
 
 from database import trading as tdb
 from risk.reconciliation import reconcile_position

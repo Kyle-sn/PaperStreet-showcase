@@ -86,6 +86,66 @@ def test_last_bar_signal_never_fills_under_next_open():
 
 
 # ---------------------------------------------------------------------------
+# Engine: signal_hook / trade_start
+# ---------------------------------------------------------------------------
+
+class CountingStrategy(BaseStrategy):
+    """Emits a BUY every bar and reports its own call count as decision_state
+    -- enough to exercise the parity hook without a real strategy's
+    complexity."""
+    def __init__(self):
+        self.calls = 0
+
+    def on_bar(self, bar, position=0.0):
+        self.calls += 1
+        return self.buy(1)
+
+    def decision_state(self):
+        return {"calls": self.calls}
+
+
+def test_signal_hook_fires_once_per_bar_with_position_orders_decision_state():
+    bars = make_bars(closes=[10, 10, 10])
+    strategy = CountingStrategy()
+    pf = Portfolio(starting_cash=100_000)
+    broker = SimBroker(commission_per_share=0, commission_min=0)
+    seen = []
+    engine = BacktestEngine(
+        bars, strategy, pf, broker,
+        signal_hook=lambda bar, pos, orders, state: seen.append((pos, len(orders), state)),
+    )
+    engine.run()
+
+    assert len(seen) == 3
+    # Bar 0: flat going in, no prior fill yet.
+    assert seen[0] == (0.0, 1, {"calls": 1})
+    # Bar 1: bar 0's BUY already filled at bar 1's open before the hook fires
+    # -- position_in reflects that, exactly like the strategy's own on_bars input.
+    assert seen[1] == (1.0, 1, {"calls": 2})
+
+
+def test_trade_start_discards_warmup_orders_and_skips_hook():
+    bars = make_bars(closes=[10, 10, 10, 10])
+    strategy = CountingStrategy()
+    pf = Portfolio(starting_cash=100_000)
+    broker = SimBroker(commission_per_share=0, commission_min=0)
+    seen = []
+    # Bars 0-1 (datetime < 2) are warm-up: the strategy still sees them (to
+    # build up state) but its orders are discarded and the hook never fires.
+    engine = BacktestEngine(
+        bars, strategy, pf, broker, trade_start=2,
+        signal_hook=lambda bar, pos, orders, state: seen.append(bar["datetime"]),
+    )
+    engine.run()
+
+    assert strategy.calls == 4  # every bar still ran through on_bar
+    assert seen == [2, 3]       # hook only fired for the two trading bars
+    # Bar 0/1's BUYs were never queued. Bar 2's BUY queues and fills at bar
+    # 3's open; bar 3's own BUY has no bar 4 to fill against.
+    assert pf.position == 1.0
+
+
+# ---------------------------------------------------------------------------
 # Short support and long-only guard
 # ---------------------------------------------------------------------------
 
@@ -141,17 +201,17 @@ def test_weighted_average_cost_on_add():
 def test_commission_min_floor_applied():
     broker = SimBroker(commission_per_share=0.005, commission_min=1.0, slippage_bps=0)
     broker.queue(OrderRequest("BUY", 10))  # 10 * 0.005 = 0.05 -> floored to 1.0
-    fill = broker.fill_pending({"datetime": 0, "open": 100, "high": 100, "low": 100, "close": 100})
-    assert fill.commission == 1.0
+    fills = broker.fill_pending({"datetime": 0, "open": 100, "high": 100, "low": 100, "close": 100})
+    assert len(fills) == 1 and fills[0].commission == 1.0
 
 
 def test_slippage_moves_buy_up_and_sell_down():
     broker = SimBroker(commission_per_share=0, commission_min=0, slippage_bps=100)  # 1%
     bar = {"datetime": 0, "open": 100, "high": 100, "low": 100, "close": 100}
     broker.queue(OrderRequest("BUY", 1))
-    assert broker.fill_pending(bar).price == pytest.approx(101)
+    assert broker.fill_pending(bar)[0].price == pytest.approx(101)
     broker.queue(OrderRequest("SELL", 1))
-    assert broker.fill_pending(bar).price == pytest.approx(99)
+    assert broker.fill_pending(bar)[0].price == pytest.approx(99)
 
 
 def test_limit_buy_fills_only_when_bar_trades_through():
@@ -159,19 +219,36 @@ def test_limit_buy_fills_only_when_bar_trades_through():
     order = OrderRequest("BUY", 1, order_type="LMT", limit_price=95)
     # Bar low 96 never reaches 95 -> no fill.
     broker.queue(order)
-    assert broker.fill_pending({"datetime": 0, "open": 100, "high": 101, "low": 96, "close": 99}) is None
+    assert broker.fill_pending({"datetime": 0, "open": 100, "high": 101, "low": 96, "close": 99}) == []
     # Bar low 94 crosses 95 -> fills at min(limit, open) = 95.
     broker.queue(order)
-    fill = broker.fill_pending({"datetime": 1, "open": 100, "high": 101, "low": 94, "close": 96})
-    assert fill is not None and fill.price == 95
+    fills = broker.fill_pending({"datetime": 1, "open": 100, "high": 101, "low": 94, "close": 96})
+    assert len(fills) == 1 and fills[0].price == 95
 
 
 def test_limit_buy_gap_fills_at_open_when_better():
     broker = SimBroker(commission_per_share=0, commission_min=0)
     broker.queue(OrderRequest("BUY", 1, order_type="LMT", limit_price=95))
     # Opens at 90, already below the 95 limit -> fill at the better open price.
-    fill = broker.fill_pending({"datetime": 0, "open": 90, "high": 96, "low": 89, "close": 92})
-    assert fill.price == 90
+    fills = broker.fill_pending({"datetime": 0, "open": 90, "high": 96, "low": 89, "close": 92})
+    assert fills[0].price == 90
+
+
+def test_queue_does_not_overwrite_same_bar_orders():
+    # Two orders queued for the same bar before fill_pending() clears the
+    # queue both fill -- a single-slot queue would silently drop the first.
+    broker = SimBroker(commission_per_share=0, commission_min=0)
+    bar = {"datetime": 0, "open": 100, "high": 100, "low": 100, "close": 100}
+    broker.queue(OrderRequest("BUY", 1))
+    broker.queue(OrderRequest("SELL", 2))
+    fills = broker.fill_pending(bar)
+    assert [(f.action, f.quantity) for f in fills] == [("BUY", 1), ("SELL", 2)]
+
+
+def test_queue_ignores_none():
+    broker = SimBroker(commission_per_share=0, commission_min=0)
+    broker.queue(None)
+    assert broker.fill_pending({"datetime": 0, "open": 100, "high": 100, "low": 100, "close": 100}) == []
 
 
 # ---------------------------------------------------------------------------
