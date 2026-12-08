@@ -48,6 +48,41 @@ Every candidate follows `docs/RESEARCH_PROCESS.md`: a split into development dat
 
 Everything the system learns about the market is captured to disk once and replayed from there, so research, backtests and the live loop read the same bytes.
 
+```mermaid
+flowchart LR
+    IBKR[("IBKR<br/>historical bars")]
+    subgraph RAW["Vendor raw stores (research only, immutable)"]
+        direction TB
+        DBN["Databento<br/>CME definitions, statistics"]
+        CBOE["Cboe VX history"]
+        CAL["Treasury auctions, FOMC,<br/>CPI, payrolls, EIA"]
+    end
+    subgraph DB["paperstreet.db (SQLite, WAL)"]
+        BARS["market_data_bars<br/>keyed by symbol, bar size, whatToShow"]
+        LEDGER["strategy_signals, orders,<br/>executions, snapshots"]
+    end
+    FETCH["market_data/<br/>sequential fetch, pacing-safe,<br/>fail-fast on rejection"]
+    FEED["BarFeed<br/>cursor + warm-up replay"]
+    ENG["Live engine<br/>run_live.py"]
+    BT["Backtest engine<br/>next-open fills"]
+    PAR["Nightly parity job"]
+    RES["Research studies<br/>research/killed/"]
+    VAL["validate_cache<br/>cache vs fresh pull"]
+
+    IBKR --> FETCH --> BARS
+    BARS --> FEED --> ENG --> LEDGER
+    BARS --> BT
+    LEDGER --> PAR
+    BARS --> PAR
+    BT -. "same strategy code" .- ENG
+    PAR -- "parity_diff alert" --> ALERT["Discord"]
+    BARS --> VAL
+    DBN --> RES
+    CBOE --> RES
+    CAL --> RES
+    BARS --> RES
+```
+
 - **Bar cache.** `market_data/` wraps IBKR's `reqHistoricalData` (sequential, to respect the 60-requests-per-10-minutes pacing limit) and writes every bar to a `market_data_bars` table keyed on symbol, bar size and `whatToShow` (`TRADES` vs `ADJUSTED_LAST` never collide). Re-pulls overwrite on conflict, so a corrected bar replaces a stale one, and `python -m database.validate_cache` diffs the cache against fresh data field by field. Rejected requests fail fast with the IBKR error rather than waiting out a timeout. `python -m backtesting.data SYMBOL [bar_size] [duration]` fills the cache for offline backtests.
 - **Live bar feed.** `market_data/bar_feed.py` keeps an intraday cursor over completed bars so the engine sees each bar exactly once, and replays trailing bars to warm a strategy up before its first live decision. Without a real-time subscription IBKR serves 5-minute bars about 11 minutes late, and the EOD checks are timed to absorb that.
 - **Decision ledger.** Each live decision is written to `strategy_signals` alongside the orders, executions and account and position snapshots. That ledger is what the nightly parity job replays against, and it is what makes a live day auditable after the fact.
