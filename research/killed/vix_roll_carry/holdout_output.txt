@@ -1,0 +1,29 @@
+Holdout: 2021-01-04 to 2026-09-29 (5.7 years)
+
+Episodes (frozen, settle fills, % of $75k):
+                          pnl_pct  worst_drawdown_pct
+episode                                              
+2022 bear market            -2.97               -4.02
+2024-08 yen carry unwind     0.00                0.00
+2025-04 tariff shock         0.00                0.00
+
+Episodes (frozen, worst fills, % of $75k):
+                          pnl_pct  worst_drawdown_pct
+episode                                              
+2022 bear market            -6.31               -7.36
+2024-08 yen carry unwind     0.00                0.00
+2025-04 tariff shock         0.00                0.00
+
+       series   fill  equity  contracts  net_sharpe  ann_return_pct  max_dd_pct  worst_day_pct   skew years_positive  top2_years_share  trades  avg_hold_days  win_rate  entries_per_yr  rolls_per_yr  in_market  breakeven_per_side
+       frozen settle   75000          4       0.147           0.488      -4.498         -3.267 -4.056            4/6             1.579      28         13.607     0.607           4.893         3.495      0.264              16.767
+       frozen settle   50000          3       0.147           0.550      -5.060         -3.675 -4.056            4/6             1.579      28         13.607     0.607           4.893         3.495      0.264              16.767
+       frozen   open   75000          4      -0.190          -0.600      -7.656         -3.267 -4.773            3/6               NaN      28         13.607     0.464           4.893         3.495      0.264               4.477
+       frozen   open   50000          3      -0.190          -0.675      -8.613         -3.675 -4.773            3/6               NaN      28         13.607     0.464           4.893         3.495      0.264               4.477
+       frozen  worst   75000          4      -0.948          -3.056     -18.519         -3.267 -5.085            0/6               NaN      28         13.607     0.357           4.893         3.495      0.264             -23.259
+       frozen  worst   50000          3      -0.948          -3.438     -20.834         -3.675 -5.085            0/6               NaN      28         13.607     0.357           4.893         3.495      0.264             -23.259
+unconditional settle   75000          4       0.688           6.164     -12.019         -5.464 -1.491            6/6             0.753       1       1441.000     1.000           0.175        12.058      0.999              58.830
+unconditional settle   50000          3       0.688           6.935     -13.521         -6.148 -1.491            6/6             0.753       1       1441.000     1.000           0.175        12.058      0.999              58.830
+unconditional   open   75000          4       0.715           6.283     -10.819         -5.464 -1.424            6/6             0.698       1       1441.000     1.000           0.175        12.058      0.999              59.751
+unconditional   open   50000          3       0.715           7.069     -12.171         -6.148 -1.424            6/6             0.698       1       1441.000     1.000           0.175        12.058      0.999              59.751
+unconditional  worst   75000          4       0.142           1.329     -18.335         -5.769 -2.084            3/6             1.973       1       1441.000     1.000           0.175        12.058      0.999              21.510
+unconditional  worst   50000          3       0.142           1.495     -20.627         -6.490 -2.084            3/6             1.973       1       1441.000     1.000           0.175        12.058      0.999              21.510

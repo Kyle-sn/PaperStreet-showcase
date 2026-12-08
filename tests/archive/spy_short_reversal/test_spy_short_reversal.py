@@ -160,6 +160,6 @@ def test_registry_wiring():
     import strategy  # noqa: F401  (populates the registry)
     for name in ("spy_short_reversal", "buy_and_hold", "timing_sma"):
         assert name in STRATEGY_REGISTRY
-    built = build_strategy("spy_short_reversal", symbol="SPY",
+    built = build_strategy("spy_short_reversal", symbols=["SPY"],
                            params={"rsi_entry": 10.0})
     assert built.symbol == "SPY" and built.name == "spy_short_reversal"

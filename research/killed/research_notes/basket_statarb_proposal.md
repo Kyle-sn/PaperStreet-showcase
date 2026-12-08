@@ -2,7 +2,7 @@
 
 > Source: proposal from collaborating researcher (originally shared via Slack). Reformatted to
 > markdown; content preserved as written. This is the full reference for the strategy that
-> motivates the multi-strategy refactor (see `MULTI_STRATEGY_REFACTOR.md`).
+> motivates the multi-strategy refactor (see `docs/MULTI_STRATEGY_REFACTOR.md`).
 
 ---
 
